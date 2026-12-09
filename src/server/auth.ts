@@ -1,0 +1,499 @@
+import crypto from 'node:crypto';
+import type { Request, Response, NextFunction } from 'express';
+import { eq, sql } from 'drizzle-orm';
+import { db } from '../db/index.ts';
+import { users } from '../db/schema.ts';
+import { adminAuth } from '../lib/firebase-admin.ts';
+import { can, type Capability } from '../lib/permissions.ts';
+
+export type UserRole =
+  | 'SUPER_ADMIN'
+  | 'COLLEGE_ADMIN'
+  | 'DEAN'
+  | 'DEPT_ADMIN'
+  | 'HOD'
+  | 'FACULTY'
+  | 'NON_FACULTY'
+  | 'CR'
+  | 'STUDENT';
+
+export type AccountStatus =
+  | 'ACTIVE'
+  | 'DISABLED'
+  | 'TRANSFERRED_OUT'
+  | 'PASSED_OUT'
+  | 'SUSPENDED';
+
+export const TOP_ADMIN_ROLES: UserRole[] = ['SUPER_ADMIN', 'COLLEGE_ADMIN', 'DEAN'];
+export const ADMIN_ROLES: UserRole[] = ['SUPER_ADMIN', 'COLLEGE_ADMIN', 'DEAN', 'DEPT_ADMIN', 'HOD'];
+export const MANAGED_ADMIN_ROLES: UserRole[] = ['COLLEGE_ADMIN', 'DEAN', 'DEPT_ADMIN', 'HOD'];
+export const STAFF_ROLES: UserRole[] = ['SUPER_ADMIN', 'COLLEGE_ADMIN', 'DEAN', 'DEPT_ADMIN', 'HOD', 'FACULTY'];
+
+export const PRINCIPAL_EMAIL = 'principal@vvce.ac.in';
+export const PRINCIPAL_LOGIN_ALIASES = new Set([
+  'principal@vvce.ac.in',
+  'principle@vvce.ac.in',
+  'principle@vvce.acin',
+]);
+export const ALLOWED_EMAIL_DOMAIN = '@vvce.ac.in';
+export const BLOCKED_PERSONAL_EMAIL_MESSAGE =
+  'You are not a student/faculty of VVCE. Please use your VVCE PRN or college email.';
+
+export function normalizeLoginIdentifier(raw: string): string {
+  const clean = String(raw || '').trim();
+  if (PRINCIPAL_LOGIN_ALIASES.has(clean.toLowerCase())) {
+    return PRINCIPAL_EMAIL;
+  }
+  return clean;
+}
+
+export function isPrincipalAccount(user: { email?: string | null } | null | undefined): boolean {
+  return Boolean(user?.email && user.email.trim().toLowerCase() === PRINCIPAL_EMAIL);
+}
+
+export function isAllowedCollegeEmail(email: string | null | undefined): boolean {
+  if (!email || typeof email !== 'string') return false;
+  const clean = email.trim().toLowerCase();
+  if (PRINCIPAL_LOGIN_ALIASES.has(clean)) return true;
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean)) return false;
+  return clean.endsWith(ALLOWED_EMAIL_DOMAIN);
+}
+
+export function validateStrongPassword(password: string): string | null {
+  if (typeof password !== 'string' || password.length < 8) {
+    return 'Password must be at least 8 characters long and include uppercase, lowercase, a number, and a symbol.';
+  }
+  if (!/[A-Z]/.test(password)) {
+    return 'Password must include at least one uppercase letter (A–Z).';
+  }
+  if (!/[a-z]/.test(password)) {
+    return 'Password must include at least one lowercase letter (a–z).';
+  }
+  if (!/[0-9]/.test(password)) {
+    return 'Password must include at least one number (0–9).';
+  }
+  if (!/[^A-Za-z0-9\s]/.test(password)) {
+    return 'Password must include at least one symbol (e.g., @, #, $, %, &, *).';
+  }
+  return null;
+}
+
+export function normalizeDob(raw: unknown): { iso: string | null; ddmmyyyy: string | null; valid: boolean } {
+  const s = String(raw ?? '').trim();
+  if (!s) return { iso: null, ddmmyyyy: null, valid: true };
+
+  let year = 0;
+  let month = 0;
+  let day = 0;
+
+  const isoMatch = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  const dmyMatch = s.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/);
+  const compactMatch = s.match(/^(\d{2})(\d{2})(\d{4})$/);
+
+  if (isoMatch) {
+    year = Number(isoMatch[1]);
+    month = Number(isoMatch[2]);
+    day = Number(isoMatch[3]);
+  } else if (dmyMatch) {
+    day = Number(dmyMatch[1]);
+    month = Number(dmyMatch[2]);
+    year = Number(dmyMatch[3]);
+  } else if (compactMatch) {
+    day = Number(compactMatch[1]);
+    month = Number(compactMatch[2]);
+    year = Number(compactMatch[3]);
+  } else {
+    return { iso: null, ddmmyyyy: null, valid: false };
+  }
+
+  if (year < 1920 || year > 2025 || month < 1 || month > 12 || day < 1 || day > 31) {
+    return { iso: null, ddmmyyyy: null, valid: false };
+  }
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  if (dt.getUTCFullYear() !== year || dt.getUTCMonth() !== month - 1 || dt.getUTCDate() !== day) {
+    return { iso: null, ddmmyyyy: null, valid: false };
+  }
+
+  const dd = String(day).padStart(2, '0');
+  const mm = String(month).padStart(2, '0');
+  const yyyy = String(year);
+  return {
+    iso: `${yyyy}-${mm}-${dd}`,
+    ddmmyyyy: `${dd}${mm}${yyyy}`,
+    valid: true,
+  };
+}
+
+// Prefer explicit SESSION_SECRET; if unset in hosted environments, derive a 256-bit key from runtime secrets or generate an ephemeral key rather than crashing startup.
+function resolveSessionSecret(): string {
+  const configured = process.env.SESSION_SECRET?.trim();
+  if (configured && configured.length >= 16) return configured;
+  const runtimeSecret =
+    process.env.SQL_PASSWORD?.trim() ||
+    process.env.FIREBASE_PRIVATE_KEY?.trim() ||
+    process.env.GEMINI_API_KEY?.trim();
+  if (runtimeSecret) {
+    if (process.env.NODE_ENV === 'production') {
+      console.warn(
+        '[auth] SESSION_SECRET is not set; deriving a session signing key from runtime credentials. Configure SESSION_SECRET (min 16 chars) for explicit key management.'
+      );
+    }
+    return crypto
+      .createHmac('sha256', runtimeSecret)
+      .update(`vvce-smartcampus-session-v1:${process.env.SQL_DB_NAME || process.env.K_SERVICE || 'default'}`)
+      .digest('hex');
+  }
+  if (process.env.NODE_ENV === 'production') {
+    console.warn(
+      '[auth] SESSION_SECRET is not set; using an ephemeral signing key for this instance. Configure SESSION_SECRET (min 16 chars) to persist sessions across restarts.'
+    );
+  }
+  return crypto.randomBytes(32).toString('hex');
+}
+
+// Note: VVCE SmartCampus does not collect or store Aadhaar numbers in standard workflows.
+// Use configured AADHAAR_HASH_PEPPER if provided; otherwise generate a cryptographically random runtime pepper without crashing startup.
+function resolveAadhaarPepper(): string {
+  const configured = process.env.AADHAAR_HASH_PEPPER?.trim();
+  if (configured && configured.length >= 16) return configured;
+  if (process.env.NODE_ENV === 'production') {
+    console.warn('[auth] AADHAAR_HASH_PEPPER is not set; using an ephemeral runtime pepper.');
+  }
+  return crypto.randomBytes(32).toString('hex');
+}
+
+const SIGNING_KEY = resolveSessionSecret();
+const AADHAAR_PEPPER = resolveAadhaarPepper();
+const TOKEN_TTL_MS = 1000 * 60 * 60 * 12; // 12 hours
+
+export interface AuthenticatedUser {
+  id: number;
+  uid: string | null;
+  prn: string | null;
+  employeeId: string | null;
+  email: string;
+  fullName: string;
+  dob: string | null;
+  fatherName: string | null;
+  role: UserRole;
+  authorizedRoles: UserRole[];
+  departmentId: number | null;
+  semester: number | null;
+  sectionId: number | null;
+  labBatch: string | null;
+  academicYear: string | null;
+  mustResetPassword: boolean;
+  active: boolean;
+  accountStatus: AccountStatus;
+  disabledReason: string | null;
+  disabledEffectiveDate: string | null;
+  lastLoginAt: string | null;
+  isDemo: boolean;
+  phone: string | null;
+  guardianName: string | null;
+  guardianPhone: string | null;
+  designation: string | null;
+  preferences: Record<string, unknown>;
+}
+
+export interface AuthRequest extends Request {
+  authUser?: AuthenticatedUser;
+}
+
+export function normalizeAadhaar(input: string | null | undefined): string | null {
+  if (!input || typeof input !== 'string') return null;
+  const digits = input.replace(/[\s-]+/g, '').trim();
+  if (!/^\d{12}$/.test(digits)) return null;
+  return digits;
+}
+
+export function hashAadhaar(digits12: string): string {
+  return crypto.createHmac('sha256', AADHAAR_PEPPER).update(digits12).digest('hex');
+}
+
+export function maskAadhaar(digits12: string): string {
+  return `XXXX-XXXX-${digits12.slice(-4)}`;
+}
+
+export function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+export function verifyPassword(password: string, storedHash: string | null | undefined): boolean {
+  if (!storedHash || !storedHash.includes(':')) return false;
+  const [salt, keyHex] = storedHash.split(':');
+  if (!salt || !keyHex) return false;
+  const derived = crypto.scryptSync(password, salt, 64);
+  const storedBuf = Buffer.from(keyHex, 'hex');
+  if (derived.length !== storedBuf.length) return false;
+  return crypto.timingSafeEqual(derived, storedBuf);
+}
+
+export function generateSecureTempPassword(length = 12): string {
+  const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const lower = 'abcdefghijkmnopqrstuvwxyz';
+  const digits = '23456789';
+  const symbols = '@#$%&*!';
+  const all = upper + lower + digits + symbols;
+  const pick = (charset: string) => charset[crypto.randomInt(0, charset.length)];
+  const chars = [pick(upper), pick(lower), pick(digits), pick(symbols)];
+  while (chars.length < Math.max(8, length)) {
+    chars.push(pick(all));
+  }
+  // Fisher-Yates shuffle with crypto.randomInt
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = crypto.randomInt(0, i + 1);
+    [chars[i], chars[j]] = [chars[j], chars[i]];
+  }
+  return chars.join('');
+}
+
+interface TokenPayload {
+  userId: number;
+  role: UserRole;
+  tv?: number;
+  exp: number;
+}
+
+export function issueSessionToken(userId: number, role: UserRole, tokenVersion = 1): string {
+  const payload: TokenPayload = {
+    userId,
+    role,
+    tv: tokenVersion,
+    exp: Date.now() + TOKEN_TTL_MS,
+  };
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', SIGNING_KEY).update(encoded).digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+export function verifySessionToken(token: string): TokenPayload | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, sig] = parts;
+  const expectedSig = crypto.createHmac('sha256', SIGNING_KEY).update(encoded).digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as TokenPayload;
+    if (!parsed.userId || !parsed.exp || Date.now() > parsed.exp) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+// DB-backed sliding/fixed window rate limiter with in-memory fallback (works across restarts & multiple instances)
+const rateBucket = new Map<string, { count: number; resetAt: number }>();
+
+export async function consumeRateLimit(
+  key: string,
+  maxAttempts: number,
+  windowMs: number
+): Promise<{ allowed: boolean; retrySec: number; count: number }> {
+  const now = Date.now();
+  const nextReset = now + windowMs;
+  try {
+    const res = await db.execute(sql`
+      INSERT INTO security_rate_limits (key, count, reset_at)
+      VALUES (${key}, 1, ${new Date(nextReset)})
+      ON CONFLICT (key) DO UPDATE SET
+        count = CASE
+          WHEN security_rate_limits.reset_at <= NOW() THEN 1
+          ELSE security_rate_limits.count + 1
+        END,
+        reset_at = CASE
+          WHEN security_rate_limits.reset_at <= NOW() THEN ${new Date(nextReset)}
+          ELSE security_rate_limits.reset_at
+        END
+      RETURNING count, reset_at
+    `);
+    const row = (res as unknown as { rows?: Array<{ count: number; reset_at: string | Date }> }).rows?.[0];
+    if (row) {
+      const count = Number(row.count) || 1;
+      const resetMs = new Date(row.reset_at).getTime();
+      if (count > maxAttempts) {
+        return { allowed: false, retrySec: Math.max(1, Math.ceil((resetMs - now) / 1000)), count };
+      }
+      return { allowed: true, retrySec: 0, count };
+    }
+  } catch {
+    // Fall back to in-memory limiter if DB table is not initialized yet
+  }
+
+  const record = rateBucket.get(key);
+  if (!record || now > record.resetAt) {
+    rateBucket.set(key, { count: 1, resetAt: nextReset });
+    return { allowed: true, retrySec: 0, count: 1 };
+  }
+  if (record.count >= maxAttempts) {
+    return { allowed: false, retrySec: Math.max(1, Math.ceil((record.resetAt - now) / 1000)), count: record.count };
+  }
+  record.count += 1;
+  return { allowed: true, retrySec: 0, count: record.count };
+}
+
+export function authRateLimiter(maxAttempts = 20, windowMs = 15 * 60 * 1000) {
+  return async (req: Request, res: Response, next: NextFunction) => {
+    const key = `auth:${req.ip || 'unknown'}:${req.path}`;
+    const result = await consumeRateLimit(key, maxAttempts, windowMs);
+    if (!result.allowed) {
+      return res.status(429).json({
+        error: `Too many authentication attempts. Please try again in ${result.retrySec} seconds.`,
+      });
+    }
+    return next();
+  };
+}
+
+export function deriveAuthorizedRoles(primaryRole: UserRole, rawSecondary?: unknown): UserRole[] {
+  const set = new Set<UserRole>([primaryRole]);
+  if (Array.isArray(rawSecondary)) {
+    for (const r of rawSecondary) {
+      if (typeof r === 'string') set.add(r as UserRole);
+    }
+  }
+  // HODs and Deans are also authorized to use the Faculty workspace for teaching classes
+  if (primaryRole === 'HOD' || primaryRole === 'DEAN') {
+    set.add('FACULTY');
+  }
+  return Array.from(set);
+}
+
+export function toAuthenticatedUser(row: typeof users.$inferSelect): AuthenticatedUser {
+  const rawPrefs = (row.preferences as Record<string, unknown>) || {};
+  const phone = typeof rawPrefs.phone === 'string' && rawPrefs.phone.trim() ? rawPrefs.phone.trim() : null;
+  const designation =
+    typeof rawPrefs.designation === 'string' && rawPrefs.designation.trim()
+      ? rawPrefs.designation.trim()
+      : null;
+
+  // Strip internal hash, Aadhaar, and private preference fields before returning to clients
+  const safePrefs = { ...rawPrefs };
+  delete safePrefs.aadhaarHash;
+  delete safePrefs.aadhaarLast4;
+  delete safePrefs.phone;
+  delete safePrefs.designation;
+  delete safePrefs.secondaryRoles;
+  delete safePrefs.readNotificationIds;
+
+  const primaryRole = row.role as UserRole;
+  const authorizedRoles = deriveAuthorizedRoles(primaryRole, rawPrefs.secondaryRoles);
+
+  return {
+    id: row.id,
+    uid: row.uid ?? null,
+    prn: row.prn ?? null,
+    employeeId: row.employeeId ?? null,
+    email: row.email,
+    fullName: row.fullName,
+    dob: row.dob ?? null,
+    fatherName: row.fatherName ?? null,
+    role: primaryRole,
+    authorizedRoles,
+    departmentId: row.departmentId ?? null,
+    semester: row.semester ?? null,
+    sectionId: row.sectionId ?? null,
+    labBatch: row.labBatch ?? null,
+    academicYear: row.academicYear ?? '2026-27',
+    mustResetPassword: row.mustResetPassword,
+    active: row.active,
+    accountStatus: ((row.accountStatus as AccountStatus) || (row.active ? 'ACTIVE' : 'DISABLED')),
+    disabledReason: row.disabledReason ?? null,
+    disabledEffectiveDate: row.disabledEffectiveDate ?? null,
+    lastLoginAt: row.lastLoginAt ? new Date(row.lastLoginAt).toISOString() : null,
+    isDemo: row.isDemo,
+    phone,
+    guardianName: row.guardianName ?? null,
+    guardianPhone: row.guardianPhone ?? null,
+    designation,
+    preferences: safePrefs,
+  };
+}
+
+export async function requireAuth(req: AuthRequest, res: Response, next: NextFunction) {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'Authentication required. Please sign in.' });
+  }
+  const token = header.slice(7).trim();
+  if (!token) {
+    return res.status(401).json({ error: 'Missing authentication token.' });
+  }
+
+  // 1. Check SmartCampus signed session token first
+  const sessionPayload = verifySessionToken(token);
+  if (sessionPayload) {
+    try {
+      const rows = await db.select().from(users).where(eq(users.id, sessionPayload.userId)).limit(1);
+      const user = rows[0];
+      if (!user || !user.active || (user.accountStatus && user.accountStatus !== 'ACTIVE')) {
+        return res.status(401).json({
+          error: 'This account has been disabled or deactivated. Your session has been terminated.',
+        });
+      }
+      const currentTv = user.tokenVersion ?? 1;
+      if (typeof sessionPayload.tv === 'number' && sessionPayload.tv !== currentTv) {
+        return res.status(401).json({
+          error: 'Your session has been revoked. Please sign in again.',
+        });
+      }
+      req.authUser = toAuthenticatedUser(user);
+      return next();
+    } catch (err) {
+      console.error('Session user lookup error:', err);
+      return res.status(500).json({ error: 'Unable to verify session right now.' });
+    }
+  }
+
+  // 2. Fallback: verify Firebase ID Token directly
+  try {
+    const decoded = await adminAuth.verifyIdToken(token);
+    const rows = await db.select().from(users).where(eq(users.uid, decoded.uid)).limit(1);
+    if (rows[0] && rows[0].active && (!rows[0].accountStatus || rows[0].accountStatus === 'ACTIVE')) {
+      req.authUser = toAuthenticatedUser(rows[0]);
+      return next();
+    }
+    return res.status(401).json({ error: 'Authenticated Google account is inactive or not yet linked.' });
+  } catch {
+    return res.status(401).json({ error: 'Invalid or expired session token. Please sign in again.' });
+  }
+}
+
+export function requireRoles(...allowed: UserRole[]) {
+  return (req: AuthRequest, res: Response, next: NextFunction) => {
+    if (!req.authUser) {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    if (!allowed.includes(req.authUser.role)) {
+      return res.status(403).json({
+        error: 'Account does not have the required permission to access this resource.',
+      });
+    }
+    return next();
+  };
+}
+
+export function requireCapability(capability: Capability) {
+  return (req: AuthRequest, res: Response, next: NextFunction) => {
+    if (!req.authUser) {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    if (ADMIN_ROLES.includes(req.authUser.role) && capability !== 'manageBackup' && capability !== 'cabin.edit') {
+      return next();
+    }
+    if (!can(req.authUser, capability)) {
+      return res.status(403).json({
+        error: 'Account does not have the required permission to perform this action.',
+      });
+    }
+    return next();
+  };
+}

@@ -1,0 +1,6 @@
+{
+  "name": "VVCE SmartCampus",
+  "description": "Intelligent Academic Scheduling, Campus Events, Mentoring & Student-Faculty Platform for Vidyavardhaka College of Engineering (VVCE), Gokulam 3rd Stage, Mysuru, Karnataka - 570002.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
