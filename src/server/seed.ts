@@ -28,6 +28,7 @@ import {
   isAllowedCollegeEmail,
   verifyPassword,
 } from './auth.ts';
+import { resolvePrincipalPasswordPatch } from './passwordService.ts';
 
 export const DEFAULT_VVCE_LOGO_URL = '/assets/aistudio/image_8a9db344.png';
 const LEGACY_GENERATED_LOGO_URL = '/src/assets/images/vvce_official_logo_1795737770589.jpg';
@@ -838,8 +839,7 @@ export async function ensurePrincipalSuperAdmin(): Promise<typeof users.$inferSe
     .where(sql`LOWER(${users.email}) = ${PRINCIPAL_EMAIL}`)
     .limit(1);
 
-  const initialPassword = process.env.PRINCIPAL_INITIAL_PASSWORD?.trim() || '';
-  const forceChange = String(process.env.PRINCIPAL_FORCE_CHANGE ?? 'true').trim().toLowerCase() !== 'false';
+  const initialPassword = process.env.PRINCIPAL_INITIAL_PASSWORD;
 
   if (existing[0]) {
     const row = existing[0];
@@ -849,12 +849,15 @@ export async function ensurePrincipalSuperAdmin(): Promise<typeof users.$inferSe
     if (row.accountStatus !== 'ACTIVE') patch.accountStatus = 'ACTIVE';
     if (row.isDemo) patch.isDemo = false;
     if (!row.employeeId) patch.employeeId = 'VVCE-PRINCIPAL';
-    if (initialPassword && !verifyPassword(initialPassword, row.passwordHash)) {
-      patch.passwordHash = hashPassword(initialPassword);
-      patch.mustResetPassword = forceChange;
-      patch.failedLoginAttempts = 0;
-      patch.lockedUntil = null;
+
+    const resolved = resolvePrincipalPasswordPatch(Boolean(row.passwordHash), initialPassword);
+    if (resolved.error) {
+      console.error(resolved.error);
+    } else if (resolved.warning && !row.passwordHash) {
+      console.warn(resolved.warning);
     }
+    Object.assign(patch, resolved.patch);
+
     if (Object.keys(patch).length > 0) {
       const [updated] = await db.update(users).set(patch).where(eq(users.id, row.id)).returning();
       return updated || row;
@@ -862,10 +865,11 @@ export async function ensurePrincipalSuperAdmin(): Promise<typeof users.$inferSe
     return row;
   }
 
-  if (!initialPassword) {
-    console.warn(
-      'PRINCIPAL_INITIAL_PASSWORD is not set. Created Principal Super Admin placeholder; set PRINCIPAL_INITIAL_PASSWORD or complete one-time first-run setup to activate sign-in.'
-    );
+  const resolved = resolvePrincipalPasswordPatch(false, initialPassword);
+  if (resolved.error) {
+    console.error(resolved.error);
+  } else if (resolved.warning) {
+    console.warn(resolved.warning);
   }
 
   const [created] = await db
@@ -875,8 +879,9 @@ export async function ensurePrincipalSuperAdmin(): Promise<typeof users.$inferSe
       employeeId: 'VVCE-PRINCIPAL',
       fullName: 'Principal, VVCE',
       role: 'SUPER_ADMIN',
-      passwordHash: initialPassword ? hashPassword(initialPassword) : null,
-      mustResetPassword: forceChange,
+      passwordHash: resolved.patch.passwordHash ?? null,
+      tempPasswordExpiresAt: null,
+      mustResetPassword: true,
       academicYear: '2026-27',
       accountStatus: 'ACTIVE',
       tokenVersion: 1,

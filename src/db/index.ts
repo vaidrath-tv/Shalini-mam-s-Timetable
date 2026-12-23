@@ -7,33 +7,34 @@ import { PGlite } from '@electric-sql/pglite';
 import { Pool } from 'pg';
 import * as schema from './schema.ts';
 
+import { assertProductionDatabaseConfig } from './config.ts';
+
 declare global {
   var _postgresPool: Pool | undefined;
   var _pgliteClient: PGlite | undefined;
   var _pgliteSchemaReady: Promise<void> | undefined;
 }
 
-function isCloudSqlSocketAvailable(): boolean {
-  const sqlHost = process.env.SQL_HOST?.trim();
-  if (!sqlHost) return false;
-  if (sqlHost.startsWith('/')) {
-    return fs.existsSync(path.join(sqlHost, '.s.PGSQL.5432'));
-  }
-  return true;
-}
-
-const useCloudSql = isCloudSqlSocketAvailable();
+const dbConfig = assertProductionDatabaseConfig(process.env, (socketPath) => fs.existsSync(socketPath));
+const useCloudSql = dbConfig.mode === 'postgres';
 
 export const createPool = () => {
   if (!global._postgresPool) {
-    global._postgresPool = new Pool({
-      host: process.env.SQL_HOST,
-      user: process.env.SQL_USER,
-      password: process.env.SQL_PASSWORD,
-      database: process.env.SQL_DB_NAME,
-      max: 10,
-      connectionTimeoutMillis: 15000,
-    });
+    const databaseUrl = process.env.DATABASE_URL?.trim();
+    global._postgresPool = databaseUrl
+      ? new Pool({
+          connectionString: databaseUrl,
+          max: 10,
+          connectionTimeoutMillis: 15000,
+        })
+      : new Pool({
+          host: process.env.SQL_HOST,
+          user: process.env.SQL_USER,
+          password: process.env.SQL_PASSWORD,
+          database: process.env.SQL_DB_NAME,
+          max: 10,
+          connectionTimeoutMillis: 15000,
+        });
 
     global._postgresPool.on('error', (err) => {
       console.error('Unexpected error on idle SQL pool client:', err);
@@ -608,6 +609,21 @@ ALTER TABLE "timing_configs"
 
 ALTER TABLE "timing_configs"
   ALTER COLUMN "saturday_enabled" SET DEFAULT false;
+
+ALTER TABLE "users"
+  ADD COLUMN IF NOT EXISTS "temp_password_expires_at" timestamp;
+
+UPDATE "users"
+SET
+  "password_hash" = NULL,
+  "temp_password_expires_at" = NULL,
+  "token_version" = COALESCE("token_version", 1) + 1
+WHERE
+  "must_reset_password" = true
+  AND "is_demo" = false
+  AND LOWER("email") <> 'principal@vvce.ac.in'
+  AND "temp_password_expires_at" IS NULL
+  AND "password_hash" IS NOT NULL;
 `;
 
 export async function ensureLocalSchemaReady(): Promise<void> {

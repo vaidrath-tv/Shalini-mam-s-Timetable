@@ -183,6 +183,8 @@ export interface AuthenticatedUser {
   labBatch: string | null;
   academicYear: string | null;
   mustResetPassword: boolean;
+  tempPasswordExpiresAt: string | null;
+  passwordNotSet: boolean;
   active: boolean;
   accountStatus: AccountStatus;
   disabledReason: string | null;
@@ -404,6 +406,8 @@ export function toAuthenticatedUser(row: typeof users.$inferSelect): Authenticat
     labBatch: row.labBatch ?? null,
     academicYear: row.academicYear ?? '2026-27',
     mustResetPassword: row.mustResetPassword,
+    tempPasswordExpiresAt: row.tempPasswordExpiresAt ? new Date(row.tempPasswordExpiresAt).toISOString() : null,
+    passwordNotSet: !row.passwordHash,
     active: row.active,
     accountStatus: ((row.accountStatus as AccountStatus) || (row.active ? 'ACTIVE' : 'DISABLED')),
     disabledReason: row.disabledReason ?? null,

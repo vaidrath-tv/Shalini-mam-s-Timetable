@@ -1,10 +1,12 @@
 import dotenv from 'dotenv';
-dotenv.config({ override: true });
+dotenv.config();
 import http from 'node:http';
 import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { ensureLocalSchemaReady } from './src/db/index.ts';
 import apiRouter from './src/server/routes.ts';
+import { ensurePrincipalSuperAdmin } from './src/server/seed.ts';
 import { startEventLifecycleScheduler } from './src/server/improvementsRoutes.ts';
 import { startExamReminderScheduler } from './src/server/examService.ts';
 
@@ -12,9 +14,13 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 async function startServer() {
+  // Fail fast at startup if the persistent database is missing or unreachable (no PGlite fallback in production).
+  await ensureLocalSchemaReady();
+  await ensurePrincipalSuperAdmin();
+
   const app = express();
   const httpServer = http.createServer(app);
-  const PORT = process.env.NODE_ENV === 'production' ? Number(process.env.PORT) || 3000 : 3000;
+  const PORT = Number(process.env.PORT) || 3000;
 
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '16mb' }));

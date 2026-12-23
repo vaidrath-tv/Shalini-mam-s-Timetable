@@ -79,8 +79,14 @@ import {
   type UserRole,
 } from './auth.ts';
 import { buildAccountEmailHtml, sendMail } from './mailer.ts';
+import {
+  ONE_TIME_PASSWORD_TTL_HOURS,
+  deliverOneTimePasswordEmail,
+  isOneTimePasswordExpired,
+  issueOneTimePasswordExpiry,
+} from './passwordService.ts';
 import { adminAuth } from '../lib/firebase-admin.ts';
-import { DEFAULT_VVCE_LOGO_URL, ensurePrincipalSuperAdmin, ensureSeeded, syncGoogleUser } from './seed.ts';
+import { DEFAULT_VVCE_LOGO_URL, ensureSeeded, syncGoogleUser } from './seed.ts';
 import {
   allocateFacultyAutomatically,
   analyzeTimetableImpact,
@@ -321,74 +327,6 @@ const FORGOT_PASSWORD_WINDOW_MS = 60 * 60 * 1000;
 const FORGOT_PASSWORD_GENERIC_MESSAGE = 'If the account exists, an email has been sent.';
 const forgotPasswordRequestsByUser = new Map<number, number[]>();
 
-// One-time Principal Super Admin status check (true ONLY when PRINCIPAL_INITIAL_PASSWORD was unset and no password is set yet)
-router.get('/auth/principal-status', async (_req, res: Response) => {
-  try {
-    const principal = await ensurePrincipalSuperAdmin();
-    res.json({
-      email: PRINCIPAL_EMAIL,
-      needsInitialSetup: !principal.passwordHash,
-    });
-  } catch (err) {
-    console.error('Principal status error:', err);
-    res.status(500).json({ error: 'Unable to check institutional setup status.' });
-  }
-});
-
-// One-time atomic first-run claim for Principal Super Admin when PRINCIPAL_INITIAL_PASSWORD is not configured
-router.post('/auth/principal-setup', authRateLimiter(10, 15 * 60 * 1000), async (req, res: Response) => {
-  try {
-    const { password } = req.body || {};
-    if (typeof password !== 'string') {
-      return res.status(400).json({ error: 'A strong password is required.' });
-    }
-    const strengthErr = validateStrongPassword(password);
-    if (strengthErr) {
-      return res.status(400).json({ error: strengthErr });
-    }
-
-    const principal = await ensurePrincipalSuperAdmin();
-    if (principal.passwordHash) {
-      return res.status(403).json({
-        error: 'Principal Super Admin account is already configured. Please sign in or use Forgot password.',
-      });
-    }
-
-    const [updated] = await db
-      .update(users)
-      .set({
-        passwordHash: hashPassword(password),
-        mustResetPassword: false,
-        active: true,
-        accountStatus: 'ACTIVE',
-        lastLoginAt: new Date(),
-      })
-      .where(and(eq(users.id, principal.id), sql`${users.passwordHash} IS NULL`))
-      .returning();
-
-    if (!updated) {
-      return res.status(403).json({
-        error: 'Principal Super Admin account is already configured. Please sign in.',
-      });
-    }
-
-    await writeAudit({
-      actor: toAuthenticatedUser(updated),
-      action: 'PRINCIPAL_INITIAL_SETUP',
-      entityType: 'user',
-      entityId: updated.id,
-      summary: 'Completed one-time initial password setup for Principal, VVCE (principal@vvce.ac.in).',
-    });
-
-    const authUser = toAuthenticatedUser(updated);
-    const token = issueSessionToken(authUser.id, authUser.role, updated.tokenVersion ?? 1);
-    res.json({ token, user: authUser });
-  } catch (err) {
-    console.error('Principal setup error:', err);
-    res.status(500).json({ error: 'Unable to complete Principal setup.' });
-  }
-});
-
 router.post('/auth/login', authRateLimiter(40, 15 * 60 * 1000), async (req, res: Response) => {
   try {
     const { identifier, password, portal } = req.body || {};
@@ -473,8 +411,8 @@ router.post('/auth/login', authRateLimiter(40, 15 * 60 * 1000), async (req, res:
       });
       return res.status(403).json({
         error: isPrincipalAccount(user)
-          ? 'Principal Super Admin initial password is not yet configured. Complete first-run setup or set PRINCIPAL_INITIAL_PASSWORD.'
-          : 'Password is not initialized for this account. Use Forgot password or contact VVCE Administration.',
+          ? 'Principal Super Admin account is not yet configured. Set PRINCIPAL_INITIAL_PASSWORD in the server environment and restart.'
+          : 'No active password is set for this account. Use Forgot password or ask VVCE Administration to issue a one-time password.',
       });
     }
 
@@ -513,6 +451,19 @@ router.post('/auth/login', authRateLimiter(40, 15 * 60 * 1000), async (req, res:
       const remaining = MAX_LOGIN_FAILURES - nextFailures;
       return res.status(401).json({
         error: `Invalid credentials. Please check your password. (${remaining} attempt${remaining === 1 ? '' : 's'} remaining before temporary lockout)`,
+      });
+    }
+
+    // Enforce 72-hour expiration on one-time passwords before issuing a session
+    if (user.mustResetPassword && isOneTimePasswordExpired(user.tempPasswordExpiresAt)) {
+      await writeAudit({
+        action: 'LOGIN_BLOCKED',
+        entityType: 'user',
+        entityId: user.id,
+        summary: `Blocked login due to expired one-time password for ${user.prn || user.employeeId || user.email}.`,
+      });
+      return res.status(403).json({
+        error: `Your one-time password has expired (${ONE_TIME_PASSWORD_TTL_HOURS}-hour limit). Use Forgot password or contact VVCE Administration to issue a new one.`,
       });
     }
 
@@ -698,11 +649,13 @@ async function handleForgotPassword(req: AuthRequest, res: Response) {
     recent.push(now);
     forgotPasswordRequestsByUser.set(matchedUser.id, recent);
 
-    const tempPassword = generateSecureTempPassword(12);
+    const tempPassword = generateSecureTempPassword(14);
+    const expiresAt = issueOneTimePasswordExpiry();
     await db
       .update(users)
       .set({
         passwordHash: hashPassword(tempPassword),
+        tempPasswordExpiresAt: expiresAt,
         mustResetPassword: true,
         failedLoginAttempts: 0,
         lockedUntil: null,
@@ -711,36 +664,16 @@ async function handleForgotPassword(req: AuthRequest, res: Response) {
       .where(eq(users.id, matchedUser.id));
 
     const loginIdDisplay = matchedUser.prn || matchedUser.employeeId || matchedUser.email;
-    const textBody = [
-      `Dear ${matchedUser.fullName},`,
-      '',
-      'A password reset was requested for your VVCE SmartCampus account.',
-      '',
-      `Login ID: ${loginIdDisplay}`,
-      `College Email: ${matchedUser.email}`,
-      `Temporary Password: ${tempPassword}`,
-      '',
-      'You will be required to choose a new strong password immediately after signing in.',
-      'If you did not request this reset, contact VVCE Administration immediately.',
-    ].join('\n');
-
-    const htmlBody = buildAccountEmailHtml({
-      heading: 'Temporary Password Issued',
-      recipientName: matchedUser.fullName,
-      intro: 'A password reset was requested for your VVCE SmartCampus account. Use the temporary password below to sign in and set a new strong password immediately.',
-      details: [
-        { label: 'Login ID', value: loginIdDisplay },
-        { label: 'College Email', value: matchedUser.email },
-        { label: 'Temporary Password', value: tempPassword },
-      ],
-      footerNote: 'For security, your previous sessions have been signed out and you must change this password at next login.',
-    });
-
-    await sendMail({
+    await deliverOneTimePasswordEmail({
       to: matchedUser.email,
-      subject: '[VVCE SmartCampus] Password Reset — Temporary Password',
-      text: textBody,
-      html: htmlBody,
+      recipientName: matchedUser.fullName,
+      loginId: loginIdDisplay,
+      temporaryPassword: tempPassword,
+      expiresAt,
+      heading: 'Temporary Password Issued',
+      subject: '[VVCE SmartCampus] Password Reset — One-Time Password',
+      intro: `A password reset was requested for your VVCE SmartCampus account. Use the one-time temporary password below to sign in and set a new strong password immediately. This password expires in ${ONE_TIME_PASSWORD_TTL_HOURS} hours.`,
+      footerNote: 'For security, your previous sessions have been signed out and you must change this password at next login. If you did not request this reset, contact VVCE Administration immediately.',
     });
 
     // NEVER log tempPassword in audit logs
@@ -748,7 +681,7 @@ async function handleForgotPassword(req: AuthRequest, res: Response) {
       action: 'FORGOT_PASSWORD_REQUEST',
       entityType: 'user',
       entityId: matchedUser.id,
-      summary: `Issued temporary password via college email for ${matchedUser.email} (${loginIdDisplay}) and enforced password change on next login.`,
+      summary: `Issued 72-hour one-time password via college email for ${matchedUser.email} (${loginIdDisplay}) and enforced password change on next login.`,
     });
 
     return res.json({ submitted: true, message: FORGOT_PASSWORD_GENERIC_MESSAGE });
@@ -790,6 +723,7 @@ router.post('/auth/change-password', requireAuth, authRateLimiter(15, 15 * 60 * 
       .update(users)
       .set({
         passwordHash: hashPassword(newPassword),
+        tempPasswordExpiresAt: null,
         mustResetPassword: false,
         failedLoginAttempts: 0,
         lockedUntil: null,
@@ -831,6 +765,7 @@ router.post('/auth/change-password', requireAuth, authRateLimiter(15, 15 * 60 * 
         subject: '[VVCE SmartCampus] Your Generated Account Password',
         text: textBody,
         html: htmlBody,
+        sensitive: true,
       });
       emailedGeneratedPassword = true;
     }
@@ -4673,18 +4608,20 @@ router.patch('/change-requests/:id', requireAuth, async (req: AuthRequest, res: 
       }
     }
 
-    // On PASSWORD_RESET_REQUEST approval: generate secure random temp password, invalidate sessions, force reset on next login
+    // On PASSWORD_RESET_REQUEST approval: generate secure random 72h temp password, email it (never log), show once only if SMTP unavailable
     if (status === 'APPROVED' && existing.requestType === 'PASSWORD_RESET_REQUEST') {
       if (!isAdmin) {
         return res.status(403).json({ error: 'Only authorized administrators can approve password reset requests.' });
       }
       const [targetRow] = await db.select().from(users).where(eq(users.id, existing.requesterId)).limit(1);
       if (targetRow) {
-        generatedTempPassword = generateSecureTempPassword(10);
+        const otp = generateSecureTempPassword(14);
+        const expiresAt = issueOneTimePasswordExpiry();
         await db
           .update(users)
           .set({
-            passwordHash: hashPassword(generatedTempPassword),
+            passwordHash: hashPassword(otp),
+            tempPasswordExpiresAt: expiresAt,
             mustResetPassword: true,
             failedLoginAttempts: 0,
             lockedUntil: null,
@@ -4692,12 +4629,27 @@ router.patch('/change-requests/:id', requireAuth, async (req: AuthRequest, res: 
           })
           .where(eq(users.id, targetRow.id));
 
+        const loginIdDisplay = targetRow.prn || targetRow.employeeId || targetRow.email;
+        const delivery = await deliverOneTimePasswordEmail({
+          to: targetRow.email,
+          recipientName: targetRow.fullName,
+          loginId: loginIdDisplay,
+          temporaryPassword: otp,
+          expiresAt,
+          heading: 'Password Reset Approved',
+          subject: '[VVCE SmartCampus] Your One-Time Temporary Password',
+          intro: `Your password reset request #${existing.id} was approved. Use this one-time password within ${ONE_TIME_PASSWORD_TTL_HOURS} hours to sign in and set your personal password.`,
+        });
+        generatedTempPassword = delivery.deliveryStatus === 'SHOW_ONCE' ? otp : null;
+
         history.push({
-          action: 'Temporary Password Issued',
+          action: 'One-Time Password Issued',
           status: 'RESOLVED',
           actorName: actor.fullName,
           actorRole: actor.role,
-          remarks: 'Secure random temporary password generated; user must set a new password at next sign-in.',
+          remarks: delivery.emailed
+            ? `72-hour one-time password emailed to ${targetRow.email}; user must set a new password at next sign-in.`
+            : '72-hour one-time password generated (SMTP unavailable — shown once to administrator); user must set a new password at next sign-in.',
           timestamp: new Date().toISOString(),
         });
         finalStatus = 'RESOLVED';
@@ -4707,7 +4659,7 @@ router.patch('/change-requests/:id', requireAuth, async (req: AuthRequest, res: 
           action: 'APPROVE_PASSWORD_RESET_REQUEST',
           entityType: 'user',
           entityId: targetRow.id,
-          summary: `Approved password reset request #${existing.id} for ${targetRow.fullName} (${targetRow.prn || targetRow.employeeId || targetRow.email}) and issued a one-time temporary password.`,
+          summary: `Approved password reset request #${existing.id} for ${targetRow.fullName} (${loginIdDisplay}) and issued a 72-hour one-time password (delivery: ${delivery.deliveryStatus}).`,
         });
       }
     }
@@ -5139,6 +5091,8 @@ router.get('/users', requireAuth, requireRoles(...ADMIN_ROLES), async (req: Auth
           assignedSubjects,
           assignedSections,
           mustResetPassword: safe.mustResetPassword,
+          tempPasswordExpiresAt: safe.tempPasswordExpiresAt,
+          passwordNotSet: safe.passwordNotSet,
           active: row.active,
           accountStatus: safe.accountStatus,
           disabledReason: safe.disabledReason,
@@ -5218,11 +5172,6 @@ router.post('/users', requireAuth, requireRoles(...ADMIN_ROLES), async (req: Aut
     if (!dobCheck.valid) {
       return res.status(400).json({ error: 'Invalid DOB format. Use YYYY-MM-DD or DD/MM/YYYY.' });
     }
-    if (!isAdminTarget && !dobCheck.ddmmyyyy) {
-      return res.status(400).json({
-        error: 'Date of Birth (DOB) is required for Student, Faculty, and Non-faculty accounts to set their initial DDMMYYYY default password.',
-      });
-    }
 
     // Official email rules: must end with @vvce.ac.in if provided; if blank, auto-set to <prn/employeeId>@vvce.ac.in (lowercase)
     const rawEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
@@ -5237,29 +5186,20 @@ router.post('/users', requireAuth, requireRoles(...ADMIN_ROLES), async (req: Aut
     const loginIdBase = (isStudentRole ? cleanPrn : cleanEmpId) || `usr${Date.now()}`;
     const cleanEmail = rawEmail || `${loginIdBase.toLowerCase().replace(/[^a-z0-9._-]/g, '')}@vvce.ac.in`;
 
-    // Default password policy:
-    // - New Student / CR / Faculty / Non-Faculty: DOB in DDMMYYYY format (hashed, mustResetPassword = true)
-    // - New Admin (created by Super Admin): custom strong password if supplied, else DOB DDMMYYYY if provided, else generated strong temp password
+    // Security policy: EVERY new account gets a cryptographically random 72-hour one-time password.
+    // Date of Birth (DOB) is strictly optional profile metadata and is NEVER used as a password.
     const suppliedPass = typeof password === 'string' ? password.trim() : '';
-    let initialPassword: string;
-    let passwordMode: 'DOB' | 'CUSTOM' | 'GENERATED' = 'DOB';
-    if (!isAdminTarget) {
-      initialPassword = dobCheck.ddmmyyyy!;
-      passwordMode = 'DOB';
-    } else if (suppliedPass) {
+    if (isAdminTarget && suppliedPass) {
       const strengthErr = validateStrongPassword(suppliedPass);
       if (strengthErr) {
         return res.status(400).json({ error: strengthErr });
       }
-      initialPassword = suppliedPass;
-      passwordMode = 'CUSTOM';
-    } else if (dobCheck.ddmmyyyy) {
-      initialPassword = dobCheck.ddmmyyyy;
-      passwordMode = 'DOB';
-    } else {
-      initialPassword = generateSecureTempPassword(12);
-      passwordMode = 'GENERATED';
     }
+    const initialPassword =
+      isAdminTarget && suppliedPass ? suppliedPass : generateSecureTempPassword(14);
+    const passwordMode: 'CUSTOM' | 'GENERATED' =
+      isAdminTarget && suppliedPass ? 'CUSTOM' : 'GENERATED';
+    const tempPasswordExpiresAt = issueOneTimePasswordExpiry();
 
     const prefs: Record<string, unknown> = {};
     if (typeof phone === 'string' && phone.trim()) {
@@ -5310,6 +5250,7 @@ router.post('/users', requireAuth, requireRoles(...ADMIN_ROLES), async (req: Aut
         fatherName: typeof fatherName === 'string' && fatherName.trim() ? fatherName.trim().slice(0, 100) : null,
         role: targetRole,
         passwordHash: hashPassword(initialPassword),
+        tempPasswordExpiresAt,
         mustResetPassword: true,
         departmentId: resolvedDeptId,
         semester: isStudentRole && semester ? Number(semester) : null,
@@ -5397,15 +5338,31 @@ router.post('/users', requireAuth, requireRoles(...ADMIN_ROLES), async (req: Aut
       createdBy: actor.id,
     });
 
+    const loginIdDisplay = created.prn || created.employeeId || created.email;
+    const delivery =
+      passwordMode === 'GENERATED'
+        ? await deliverOneTimePasswordEmail({
+            to: created.email,
+            recipientName: created.fullName,
+            loginId: loginIdDisplay,
+            temporaryPassword: initialPassword,
+            expiresAt: tempPasswordExpiresAt,
+            heading: 'Your VVCE SmartCampus Account Is Ready',
+            subject: '[VVCE SmartCampus] Account Created — One-Time Password',
+            intro: `Your ${targetRole.replace(/_/g, ' ')} account has been created by ${actor.fullName}. Use the one-time password below within ${ONE_TIME_PASSWORD_TTL_HOURS} hours to sign in and choose your personal password.`,
+          })
+        : { deliveryStatus: 'SHOW_ONCE' as const, emailed: false };
+
     await writeAudit({
       actor,
       action: isAdminTarget ? 'ADMIN_CREATED' : 'CREATE_USER_ACCOUNT',
       entityType: 'user',
       entityId: created.id,
-      summary: `Created ${targetRole} account for ${created.fullName} (${created.email}, Login ID: ${created.prn || created.employeeId || created.email}) with mandatory first-login password change.`,
+      summary: `Created ${targetRole} account for ${created.fullName} (${created.email}, Login ID: ${loginIdDisplay}) with 72-hour one-time password (delivery: ${delivery.deliveryStatus}).`,
     });
 
     const safe = toAuthenticatedUser(created);
+    const shouldShowOnce = passwordMode === 'GENERATED' && delivery.deliveryStatus === 'SHOW_ONCE';
     res.status(201).json({
       ...safe,
       facultyId: createdFacultyId,
@@ -5414,8 +5371,10 @@ router.post('/users', requireAuth, requireRoles(...ADMIN_ROLES), async (req: Aut
       active: created.active,
       createdAt: created.createdAt,
       passwordMode,
+      deliveryStatus: delivery.deliveryStatus,
+      tempPasswordExpiresAt: tempPasswordExpiresAt.toISOString(),
       roomAllocation,
-      ...(passwordMode === 'GENERATED' ? { temporaryPassword: initialPassword, oneTimeTempPassword: initialPassword } : {}),
+      ...(shouldShowOnce ? { temporaryPassword: initialPassword, oneTimeTempPassword: initialPassword } : {}),
     });
   } catch (err) {
     console.error('Create user error:', err);
@@ -5721,19 +5680,33 @@ router.post('/users/:id/reset-password', requireAuth, requireRoles(...ADMIN_ROLE
       }
       finalTempPassword = cleanPass;
     } else {
-      finalTempPassword = generateSecureTempPassword(12);
+      finalTempPassword = generateSecureTempPassword(14);
     }
+    const expiresAt = issueOneTimePasswordExpiry();
 
     await db
       .update(users)
       .set({
         passwordHash: hashPassword(finalTempPassword),
+        tempPasswordExpiresAt: expiresAt,
         mustResetPassword: true,
         failedLoginAttempts: 0,
         lockedUntil: null,
         tokenVersion: (existing.tokenVersion || 1) + 1,
       })
       .where(eq(users.id, id));
+
+    const loginIdDisplay = existing.prn || existing.employeeId || existing.email;
+    const delivery = await deliverOneTimePasswordEmail({
+      to: existing.email,
+      recipientName: existing.fullName,
+      loginId: loginIdDisplay,
+      temporaryPassword: finalTempPassword,
+      expiresAt,
+      heading: 'One-Time Password Reset',
+      subject: '[VVCE SmartCampus] Password Reset — One-Time Password',
+      intro: `Your password was reset by VVCE Administration. Use the one-time password below within ${ONE_TIME_PASSWORD_TTL_HOURS} hours to sign in and choose a new personal password.`,
+    });
 
     await db.insert(notifications).values({
       userId: id,
@@ -5751,13 +5724,16 @@ router.post('/users/:id/reset-password', requireAuth, requireRoles(...ADMIN_ROLE
       action: targetIsAdmin ? 'ADMIN_PASSWORD_RESET' : 'RESET_USER_PASSWORD',
       entityType: 'user',
       entityId: id,
-      summary: `Reset password for ${existing.email} (${existing.role}) and enabled mandatory password change on next login.`,
+      summary: `Reset password for ${existing.email} (${existing.role}) with 72-hour one-time expiry (delivery: ${delivery.deliveryStatus}).`,
     });
 
+    const shouldShowOnce = !cleanPass && delivery.deliveryStatus === 'SHOW_ONCE';
     res.json({
       updated: true,
       mustResetPassword: true,
-      ...(!cleanPass ? { temporaryPassword: finalTempPassword } : {}),
+      deliveryStatus: delivery.deliveryStatus,
+      tempPasswordExpiresAt: expiresAt.toISOString(),
+      ...(shouldShowOnce ? { temporaryPassword: finalTempPassword } : {}),
     });
   } catch (err) {
     console.error('Admin reset password error:', err);
@@ -6012,8 +5988,7 @@ async function validateOnboardingRows(params: {
     fullName: string;
     loginId: string;
     isStudent: boolean;
-    dob: string;
-    dobPassword: string;
+    dob: string | null;
     fatherName: string | null;
     departmentId: number | null;
     departmentCode: string;
@@ -6080,15 +6055,13 @@ async function validateOnboardingRows(params: {
       continue;
     }
 
-    if (!dobCheck.valid || !dobCheck.value || !dobCheck.ddmmyyyy) {
+    if (!dobCheck.valid) {
       rowErrors.push({
         row: rowNum,
         loginId: rawLoginId,
         name: fullName,
-        reason: !String(rawDob).trim()
-          ? 'Missing required DOB (used as initial DDMMYYYY default password).'
-          : `Invalid DOB format "${String(rawDob)}". Use YYYY-MM-DD or DD/MM/YYYY.`,
-        category: !String(rawDob).trim() ? 'MISSING' : 'INVALID',
+        reason: `Invalid DOB format "${String(rawDob)}". Use YYYY-MM-DD or DD/MM/YYYY.`,
+        category: 'INVALID',
       });
       continue;
     }
@@ -6179,7 +6152,6 @@ async function validateOnboardingRows(params: {
       loginId: rawLoginId,
       isStudent,
       dob: dobCheck.value,
-      dobPassword: dobCheck.ddmmyyyy,
       fatherName,
       departmentId: resolvedDept?.id ?? null,
       departmentCode: resolvedDept?.code || '',
@@ -6232,7 +6204,7 @@ router.post('/users/validate-import', requireAuth, requireRoles(...ADMIN_ROLES),
         identifier: e.loginId,
         field: e.category,
       })),
-      validPreview: result.validRows.slice(0, 20).map(({ dobPassword: _omit, ...rest }) => rest),
+      validPreview: result.validRows.slice(0, 20),
     });
   } catch (err) {
     console.error('Validate user import error:', err);
@@ -6283,8 +6255,9 @@ router.post('/users/import', requireAuth, requireRoles(...ADMIN_ROLES), async (r
     const extraErrors: Array<{ row: number; loginId: string; name: string; reason: string; category: 'DUPLICATE' | 'MISSING' | 'INVALID' }> = [];
 
     for (const v of validation.validRows) {
-      // Default password for Student, Faculty, and Non-Faculty is DOB in DDMMYYYY format (stored ONLY as hash, forced change at first login)
-      const defaultDobPassword = v.dobPassword;
+      // Security policy: generate a unique cryptographically random 72-hour one-time password for each account (NEVER DOB).
+      const oneTimePassword = generateSecureTempPassword(14);
+      const expiresAt = issueOneTimePasswordExpiry();
       const prefs: Record<string, unknown> = {};
       if (v.phone) prefs.phone = v.phone;
       if (v.designation) prefs.designation = v.designation;
@@ -6300,7 +6273,8 @@ router.post('/users/import', requireAuth, requireRoles(...ADMIN_ROLES), async (r
             dob: v.dob,
             fatherName: v.fatherName,
             role: v.targetRole,
-            passwordHash: hashPassword(defaultDobPassword),
+            passwordHash: hashPassword(oneTimePassword),
+            tempPasswordExpiresAt: expiresAt,
             mustResetPassword: true,
             departmentId: v.departmentId,
             semester: v.semester,
@@ -6334,6 +6308,18 @@ router.post('/users/import', requireAuth, requireRoles(...ADMIN_ROLES), async (r
             .onConflictDoNothing();
         }
 
+        const delivery = await deliverOneTimePasswordEmail({
+          to: v.email,
+          recipientName: v.fullName,
+          loginId: v.loginId,
+          temporaryPassword: oneTimePassword,
+          expiresAt,
+          heading: 'Your VVCE SmartCampus Account Is Ready',
+          subject: '[VVCE SmartCampus] Account Created — One-Time Password',
+          intro: `Your ${v.targetRole.replace(/_/g, ' ')} account has been created. Use the one-time password below within ${ONE_TIME_PASSWORD_TTL_HOURS} hours to sign in and choose your personal password.`,
+        });
+
+        const showOnce = delivery.deliveryStatus === 'SHOW_ONCE';
         oneTimeCredentials.push({
           name: v.fullName,
           fullName: v.fullName,
@@ -6342,8 +6328,8 @@ router.post('/users/import', requireAuth, requireRoles(...ADMIN_ROLES), async (r
           email: v.email,
           department: v.departmentCode,
           semesterSection: v.isStudent && v.semester ? `Sem ${v.semester}${v.sectionName ? `-${v.sectionName}` : ''}` : '—',
-          temporaryPassword: 'DOB (DDMMYYYY)',
-          tempPassword: 'DOB (DDMMYYYY)',
+          temporaryPassword: showOnce ? oneTimePassword : '(Emailed to college address)',
+          tempPassword: showOnce ? oneTimePassword : '(Emailed to college address)',
         });
         importedCount += 1;
       } catch {
@@ -6384,7 +6370,7 @@ router.post('/users/import', requireAuth, requireRoles(...ADMIN_ROLES), async (r
       action: 'IMPORT_USER_ACCOUNTS',
       entityType: 'import_job',
       entityId: job.id,
-      summary: `Imported ${importedCount}/${rows.length} ${String(accountType || 'USER')} accounts (${duplicateCount} duplicates, ${invalidCount} invalid, ${missingFieldsCount} missing). Initial DOB (DDMMYYYY) passwords hashed with forced first-login change.`,
+      summary: `Imported ${importedCount}/${rows.length} ${String(accountType || 'USER')} accounts (${duplicateCount} duplicates, ${invalidCount} invalid, ${missingFieldsCount} missing). Unique 72-hour one-time passwords generated and hashed with forced first-login change.`,
     });
 
     res.json({
@@ -6680,12 +6666,14 @@ router.post('/import/commit', requireAuth, requireRoles(...ADMIN_ROLES), async (
             skippedRows += 1;
             continue;
           }
-          if (!dobNorm.valid || !dobNorm.ddmmyyyy) {
-            errors.push(`Row ${i + 1}: Valid DOB (YYYY-MM-DD or DD/MM/YYYY) is required for initial default password.`);
+          if (!dobNorm.valid) {
+            errors.push(`Row ${i + 1}: Invalid DOB format. Use YYYY-MM-DD or DD/MM/YYYY.`);
             skippedRows += 1;
             continue;
           }
-          await db
+          const oneTimePassword = generateSecureTempPassword(14);
+          const expiresAt = issueOneTimePasswordExpiry();
+          const inserted = await db
             .insert(users)
             .values({
               prn: isNonFac ? null : loginId,
@@ -6695,7 +6683,8 @@ router.post('/import/commit', requireAuth, requireRoles(...ADMIN_ROLES), async (
               dob: dobNorm.value,
               fatherName,
               role: isNonFac ? 'NON_FACULTY' : 'STUDENT',
-              passwordHash: hashPassword(dobNorm.ddmmyyyy),
+              passwordHash: hashPassword(oneTimePassword),
+              tempPasswordExpiresAt: expiresAt,
               mustResetPassword: true,
               departmentId: deptByCode.get(deptCode) || allDepts[0]?.id,
               semester: isNonFac ? null : Number(r.semester) || 3,
@@ -6709,8 +6698,23 @@ router.post('/import/commit', requireAuth, requireRoles(...ADMIN_ROLES), async (
               },
               isDemo: false,
             })
-            .onConflictDoNothing();
-          importedRows += 1;
+            .onConflictDoNothing()
+            .returning({ id: users.id });
+          if (inserted.length > 0) {
+            await deliverOneTimePasswordEmail({
+              to: email,
+              recipientName: name,
+              loginId,
+              temporaryPassword: oneTimePassword,
+              expiresAt,
+              heading: 'Your VVCE SmartCampus Account Is Ready',
+              subject: '[VVCE SmartCampus] Account Created — One-Time Password',
+              intro: `Your VVCE SmartCampus account has been created. Use the one-time password below within ${ONE_TIME_PASSWORD_TTL_HOURS} hours to sign in and choose your personal password.`,
+            });
+            importedRows += 1;
+          } else {
+            skippedRows += 1;
+          }
         } else if (moduleType === 'SUBJECTS') {
           const code = String(r.code || r.subjectCode || '').trim().toUpperCase();
           const name = String(r.name || r.subjectName || '').trim();

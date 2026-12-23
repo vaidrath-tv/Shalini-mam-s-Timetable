@@ -5,6 +5,8 @@ export interface SendMailOptions {
   subject: string;
   text: string;
   html?: string;
+  /** When true (e.g., temporary passwords / account credentials), the body is NEVER written to logs. */
+  sensitive?: boolean;
 }
 
 export interface SendMailResult {
@@ -64,7 +66,8 @@ export function resolveMailDestination(originalTo: string, originalSubject: stri
 /**
  * Shared institutional mailer using Nodemailer.
  * - Honors MAIL_REDIRECT_TO by redirecting all mail to the configured address and tagging the original recipient in the subject.
- * - If SMTP is not configured, prints the message cleanly to the server console labelled "DEV EMAIL (not sent)".
+ * - If SMTP is not configured, logs non-sensitive messages in development only.
+ *   Sensitive messages (passwords / credentials) NEVER log their body in any environment.
  */
 export async function sendMail(options: SendMailOptions): Promise<SendMailResult> {
   const { effectiveTo, effectiveSubject } = resolveMailDestination(options.to, options.subject);
@@ -72,23 +75,39 @@ export async function sendMail(options: SendMailOptions): Promise<SendMailResult
 
   const transporter = getTransporter();
   if (!transporter) {
-    console.log(
-      [
-        '================ DEV EMAIL (not sent) ================',
-        `From:    ${mailFrom}`,
-        `To:      ${effectiveTo}`,
-        `Subject: ${effectiveSubject}`,
-        '------------------------------------------------------',
-        options.text,
-        '======================================================',
-      ].join('\n')
-    );
+    const isProduction = process.env.NODE_ENV === 'production';
+    if (!isProduction) {
+      if (options.sensitive) {
+        console.log(
+          [
+            '================ DEV EMAIL (not sent, body redacted) ================',
+            `From:    ${mailFrom}`,
+            `To:      ${effectiveTo}`,
+            `Subject: ${effectiveSubject}`,
+            'Body:    [REDACTED — sensitive credential email is never written to logs]',
+            '=====================================================================',
+          ].join('\n')
+        );
+      } else {
+        console.log(
+          [
+            '================ DEV EMAIL (not sent) ================',
+            `From:    ${mailFrom}`,
+            `To:      ${effectiveTo}`,
+            `Subject: ${effectiveSubject}`,
+            '------------------------------------------------------',
+            options.text,
+            '======================================================',
+          ].join('\n')
+        );
+      }
+    }
     return {
       status: 'DEV_CONSOLE',
       sent: false,
       effectiveTo,
       effectiveSubject,
-      reason: 'SMTP not configured (printed as DEV EMAIL)',
+      reason: 'SMTP not configured',
     };
   }
 

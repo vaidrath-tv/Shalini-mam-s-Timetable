@@ -616,7 +616,7 @@ export const CommunicationsHub: React.FC<CommunicationsHubProps> = ({
                 </code>
               </p>
               <p className="text-[11px] opacity-80">
-                Shown once only. The user will be forced to set a new password immediately on first sign-in.
+                Shown once only (SMTP is unavailable). Expires in 72 hours and the user must set a new password immediately on first sign-in.
               </p>
             </div>
             <div className="flex items-center gap-2 shrink-0">

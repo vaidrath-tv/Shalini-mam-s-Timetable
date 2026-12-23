@@ -72,6 +72,7 @@ export const users = pgTable('users', {
   guardianPhone: text('guardian_phone'),
   role: text('role').notNull().default('STUDENT'), // SUPER_ADMIN | COLLEGE_ADMIN | DEAN | DEPT_ADMIN | HOD | FACULTY | NON_FACULTY | CR | STUDENT
   passwordHash: text('password_hash'),
+  tempPasswordExpiresAt: timestamp('temp_password_expires_at'),
   mustResetPassword: boolean('must_reset_password').notNull().default(false),
   departmentId: integer('department_id').references(() => departments.id, { onDelete: 'set null' }),
   semester: integer('semester'),

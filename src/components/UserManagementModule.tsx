@@ -477,10 +477,6 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
       setModalError('Administrator roles require an official @vvce.ac.in email address.');
       return;
     }
-    if (modalMode === 'CREATE' && !isAdminRole && !accForm.dob.trim()) {
-      setModalError('Date of Birth is required — it sets the default first-login password (DDMMYYYY).');
-      return;
-    }
     if (modalMode === 'CREATE' && isAdminRole && accForm.password.trim()) {
       const check = checkStrongPassword(accForm.password.trim());
       if (!check.valid) {
@@ -517,6 +513,8 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
         const created = await apiFetch<
           ManagedUser & {
             temporaryPassword?: string;
+            deliveryStatus?: 'EMAILED' | 'SHOW_ONCE';
+            tempPasswordExpiresAt?: string;
             roomAllocation?: AutoRoomAllocationResult | null;
           }
         >('/api/users', {
@@ -534,6 +532,12 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
             temporaryPassword: created.temporaryPassword,
           });
         }
+        const deliveryNote =
+          created.deliveryStatus === 'EMAILED'
+            ? 'A 72-hour one-time password was emailed to their college address.'
+            : created.temporaryPassword
+            ? 'SMTP is not configured — share the one-time 72-hour password shown in the popup securely.'
+            : 'Mandatory first-login password change is active.';
         if (created.roomAllocation) {
           const deptObj = created.departmentId ? deptMap.get(created.departmentId) : null;
           setFallbackRoomErr(null);
@@ -544,13 +548,15 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
             result: created.roomAllocation,
           });
           setNotice(
-            created.roomAllocation.confirmationMessage ||
+            `${
+              created.roomAllocation.confirmationMessage ||
               created.roomAllocation.alertMessage ||
               `Account created for ${payload.fullName}.`
+            }\n${deliveryNote}`
           );
         } else {
           setNotice(
-            `Account created for ${payload.fullName} (${ROLE_LABELS[payload.role]}). Mandatory first-login password change is active.`
+            `Account created for ${payload.fullName} (${ROLE_LABELS[payload.role]}). ${deliveryNote}`
           );
         }
       } else if (editingUser) {
@@ -707,8 +713,9 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
     e.preventDefault();
     if (!resetTarget) return;
     setResetError(null);
-    if (!resetForceOnly) {
-      const check = checkStrongPassword(resetPass.trim());
+    const trimmedCustom = resetPass.trim();
+    if (!resetForceOnly && trimmedCustom) {
+      const check = checkStrongPassword(trimmedCustom);
       if (!check.valid) {
         setResetError(check.error || 'Temporary password must meet strong password requirements.');
         return;
@@ -716,21 +723,49 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
     }
     setResetSaving(true);
     try {
-      await apiFetch(`/api/users/${resetTarget.id}/reset-password`, {
+      const res = await apiFetch<{
+        updated: boolean;
+        mustResetPassword: boolean;
+        deliveryStatus?: 'EMAILED' | 'SHOW_ONCE';
+        tempPasswordExpiresAt?: string;
+        temporaryPassword?: string;
+      }>(`/api/users/${resetTarget.id}/reset-password`, {
         method: 'POST',
         body: JSON.stringify(
           resetForceOnly
             ? { forceResetOnly: true }
-            : { newPassword: resetPass.trim(), forceResetOnly: false }
+            : trimmedCustom
+            ? { newPassword: trimmedCustom, forceResetOnly: false }
+            : { forceResetOnly: false }
         ),
       });
+      if (res.temporaryPassword) {
+        setCreatedCredModal({
+          name: resetTarget.fullName,
+          loginId: resetTarget.prn || resetTarget.employeeId || resetTarget.facultyCode || resetTarget.email,
+          role: ROLE_LABELS[resetTarget.role] || resetTarget.role,
+          department: resetTarget.departmentId ? deptMap.get(resetTarget.departmentId)?.code || 'VVCE' : 'Central',
+          temporaryPassword: res.temporaryPassword,
+        });
+      }
       setNotice(
         resetForceOnly
           ? `Flagged ${resetTarget.fullName} for mandatory password reset on next sign-in.`
-          : `Password securely reset for ${resetTarget.fullName}. Mandatory change on next sign-in is enabled.`
+          : res.deliveryStatus === 'EMAILED'
+          ? `A 72-hour one-time password was emailed to ${resetTarget.email}. Mandatory change on next sign-in is enabled.`
+          : `Issued a 72-hour one-time password for ${resetTarget.fullName}. Mandatory change on next sign-in is enabled.`
       );
       setUsersList((prev) =>
-        prev.map((u) => (u.id === resetTarget.id ? { ...u, mustResetPassword: true } : u))
+        prev.map((u) =>
+          u.id === resetTarget.id
+            ? {
+                ...u,
+                mustResetPassword: true,
+                passwordNotSet: false,
+                tempPasswordExpiresAt: res.tempPasswordExpiresAt ?? u.tempPasswordExpiresAt,
+              }
+            : u
+        )
       );
       setResetTarget(null);
       setResetPass('');
@@ -1519,9 +1554,15 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
                       <div className="mt-0.5 flex items-center gap-1.5 flex-wrap">
                         <span className={`inline-block w-1.5 h-1.5 rounded-full ${statusMeta.dot}`} />
                         <span className={`font-medium ${statusMeta.text}`}>{statusMeta.label}</span>
-                        {u.mustResetPassword && (
+                        {u.passwordNotSet ? (
+                          <span className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">· Needs one-time password</span>
+                        ) : u.mustResetPassword &&
+                          u.tempPasswordExpiresAt &&
+                          new Date(u.tempPasswordExpiresAt).getTime() < Date.now() ? (
+                          <span className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">· OTP expired</span>
+                        ) : u.mustResetPassword ? (
                           <span className="text-[11px] text-amber-700 dark:text-amber-400">· Reset pending</span>
-                        )}
+                        ) : null}
                       </div>
                       {effectiveStatus !== 'ACTIVE' && u.disabledReason && (
                         <div className="text-[11px] text-rose-600 dark:text-rose-400 mt-0.5 truncate max-w-[220px]" title={u.disabledReason}>
@@ -1781,10 +1822,9 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
 
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Date of Birth {modalMode === 'CREATE' && !isAdminForm ? '*' : '(YYYY-MM-DD)'}
+                    Date of Birth (Optional, YYYY-MM-DD)
                   </label>
                   <input
-                    required={modalMode === 'CREATE' && !isAdminForm}
                     type="date"
                     value={accForm.dob}
                     onChange={(e) => setAccForm({ ...accForm, dob: e.target.value })}
@@ -1792,7 +1832,7 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
                   />
                   {modalMode === 'CREATE' && !isAdminForm && (
                     <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-                      Default first-login password is DOB in DDMMYYYY format (must change at first login).
+                      A random one-time password (valid 72 hours) is generated automatically and emailed to the user&apos;s @vvce.ac.in address. If SMTP is unavailable, it is shown once after saving.
                     </p>
                   )}
                 </div>
@@ -2062,15 +2102,14 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
                 </div>
                 <input
                   type="text"
-                  required={!resetForceOnly}
                   minLength={8}
                   value={resetPass}
                   onChange={(e) => setResetPass(e.target.value)}
-                  placeholder="Min 8 chars with A-Z, a-z, 0-9, symbol"
+                  placeholder="Leave blank to auto-generate a random 72h OTP"
                   className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono text-slate-900 dark:text-white"
                 />
                 <p className="mt-1 text-[11px] text-slate-500">
-                  Existing sessions will be revoked and the user must set a new password immediately after login.
+                  Existing sessions will be revoked, the one-time password expires in 72 hours, and the user must set a personal password immediately after login.
                 </p>
               </div>
             )}
@@ -2146,7 +2185,7 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
         {createdCredModal && (
           <div className="space-y-4 text-xs">
             <div className="rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 p-3 text-amber-900 dark:text-amber-200">
-              Share this temporary password securely with <strong>{createdCredModal.name}</strong>. It is shown only once and must be changed immediately at first sign-in.
+              Share this one-time password securely with <strong>{createdCredModal.name}</strong>. It is shown only once, expires in 72 hours, and must be changed immediately at first sign-in.
             </div>
             <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3.5 space-y-2 font-mono">
               <div className="flex justify-between">
@@ -2392,7 +2431,7 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
                   Bulk User Onboarding (Excel / CSV)
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Upload · Map Columns · Row-Level Server Validation · @vvce.ac.in Email Enforcement · Default DOB (DDMMYYYY) Initial Password
+                  Upload · Map Columns · Row-Level Server Validation · @vvce.ac.in Email Enforcement · Random 72-Hour One-Time Password
                 </p>
               </div>
               <button type="button" onClick={resetImportWizard} className="p-1.5 text-slate-400 hover:text-slate-600 cursor-pointer">
@@ -2475,7 +2514,7 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
                     Choose Excel (.xlsx) or CSV (.csv) File
                   </p>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                    DOB is required and sets the default first-login password (DDMMYYYY, stored hashed with mandatory change at login). Blank Official Email auto-sets to &lt;id&gt;@vvce.ac.in; non-@vvce.ac.in domains are rejected.
+                    Each imported account receives a unique random one-time password (expires in 72 hours, forced change at first login) emailed to its @vvce.ac.in address. Blank Official Email auto-sets to &lt;id&gt;@vvce.ac.in; non-@vvce.ac.in domains are rejected.
                   </p>
                   <input
                     type="file"
@@ -2535,7 +2574,7 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
                     ? [
                         ['fullName', 'Name *'],
                         ['prn', 'PRN / USN *'],
-                        ['dob', 'DOB (Required — DDMMYYYY password) *'],
+                        ['dob', 'DOB (Optional, profile record)'],
                         ['fatherName', "Father's Name"],
                         ['department', 'Department *'],
                         ['semester', 'Semester (1-8) *'],
@@ -2546,7 +2585,7 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
                     : [
                         ['fullName', 'Name *'],
                         ['employeeId', 'Employee ID *'],
-                        ['dob', 'DOB (Required — DDMMYYYY password) *'],
+                        ['dob', 'DOB (Optional, profile record)'],
                         ['fatherName', "Father's Name"],
                         ['department', 'Department *'],
                         ['phone', 'Phone'],
@@ -2691,7 +2730,7 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
                     className="rounded border-slate-300"
                   />
                   <span>
-                    <strong>Import valid rows only</strong> (skip rows with duplicate IDs, missing fields, or invalid DOB/semester/section)
+                    <strong>Import valid rows only</strong> (skip rows with duplicate IDs, missing fields, or invalid email/semester/section)
                   </span>
                 </label>
 
@@ -2722,7 +2761,7 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
             {/* STEP 4: IMPORTING */}
             {importStep === 4 && (
               <div className="py-10 text-center text-sm text-slate-600 dark:text-slate-300">
-                Hashing initial DOB (DDMMYYYY) passwords and provisioning campus accounts...
+                Generating unique 72-hour one-time passwords and provisioning campus accounts...
               </div>
             )}
 

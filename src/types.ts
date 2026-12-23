@@ -35,6 +35,8 @@ export interface AuthUser {
   labBatch: string | null;
   academicYear: string | null;
   mustResetPassword: boolean;
+  tempPasswordExpiresAt?: string | null;
+  passwordNotSet?: boolean;
   active?: boolean;
   accountStatus?: AccountStatus;
   disabledReason?: string | null;
@@ -86,6 +88,8 @@ export interface ManagedUser {
   assignedSections?: string[];
   canManageEvents?: boolean;
   mustResetPassword?: boolean;
+  tempPasswordExpiresAt?: string | null;
+  passwordNotSet?: boolean;
   active: boolean;
   accountStatus?: AccountStatus;
   disabledReason?: string | null;
