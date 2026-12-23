@@ -32,6 +32,7 @@ import {
   LayoutDashboard,
   LogOut,
   Menu,
+  Monitor,
   Moon,
   Search,
   Settings,
@@ -180,15 +181,15 @@ export default function App() {
   const [forcePassErr, setForcePassErr] = useState<string | null>(null);
   const [forcePassSaving, setForcePassSaving] = useState(false);
 
-  // Theme state (Light / Dark / System)
+  // Theme state (defaults to Light; user can optionally select Dark or System)
   const [theme, setTheme] = useState<'light' | 'dark' | 'system'>(() => {
     try {
-      const saved = window.localStorage.getItem('vvce_theme_mode');
+      const saved = window.localStorage.getItem('vvce_theme_preference');
       if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
     } catch {
       // ignore
     }
-    return 'system';
+    return 'light';
   });
 
   // Campus data state
@@ -222,7 +223,7 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  // Apply Tailwind v4 `.dark` class cleanly
+  // Apply Tailwind v4 `.dark` class cleanly (defaulting to Light unless Dark or System-dark is selected)
   useEffect(() => {
     const root = document.documentElement;
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
@@ -231,14 +232,43 @@ export default function App() {
       root.classList.toggle('dark', useDark);
     };
     apply();
-    try {
-      window.localStorage.setItem('vvce_theme_mode', theme);
-    } catch {
-      // ignore
-    }
     mq.addEventListener('change', apply);
     return () => mq.removeEventListener('change', apply);
   }, [theme]);
+
+  const handleThemeChange = useCallback(
+    (next: 'light' | 'dark' | 'system') => {
+      setTheme(next);
+      try {
+        window.localStorage.setItem('vvce_theme_preference', next);
+      } catch {
+        // ignore
+      }
+      if (user) {
+        setUser((prev) =>
+          prev
+            ? {
+                ...prev,
+                preferences: {
+                  ...prev.preferences,
+                  theme: next,
+                },
+              }
+            : prev
+        );
+        void apiFetch<{ preferences: AuthUser['preferences'] }>('/api/auth/preferences', {
+          method: 'PATCH',
+          body: JSON.stringify({
+            preferences: {
+              ...user.preferences,
+              theme: next,
+            },
+          }),
+        }).catch(() => {});
+      }
+    },
+    [user]
+  );
 
   // Initial public branding + brief branded splash loader
   useEffect(() => {
@@ -357,8 +387,9 @@ export default function App() {
     setForceShowNew(false);
     setForceCopied(false);
     setForcePassErr(null);
-    if (authUser.preferences?.theme) {
-      setTheme(authUser.preferences.theme);
+    const savedTheme = authUser.preferences?.theme;
+    if (savedTheme === 'light' || savedTheme === 'dark' || savedTheme === 'system') {
+      setTheme(savedTheme);
     }
     setActiveNav(authUser.role === 'NON_FACULTY' ? 'profile' : 'dashboard');
   };
@@ -899,19 +930,40 @@ export default function App() {
 
           <div className="p-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
             <PWAInstallButton compact />
-            <div className="flex items-center justify-between gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-                className="vvce-pressable flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+            <div className="pt-1 space-y-2">
+              <div
+                role="group"
+                aria-label="Theme mode"
+                className="grid grid-cols-3 gap-1 p-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/60"
               >
-                {theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
-                {theme === 'dark' ? 'Light' : 'Dark'}
-              </button>
+                {(
+                  [
+                    { id: 'light', label: 'Light', icon: Sun },
+                    { id: 'dark', label: 'Dark', icon: Moon },
+                    { id: 'system', label: 'System', icon: Monitor },
+                  ] as const
+                ).map(({ id, label, icon: Icon }) => (
+                  <button
+                    key={id}
+                    type="button"
+                    aria-pressed={theme === id}
+                    title={`Switch to ${label} theme`}
+                    onClick={() => handleThemeChange(id)}
+                    className={`vvce-pressable inline-flex items-center justify-center gap-1 py-1.5 px-1.5 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                      theme === id
+                        ? 'bg-[#0F294A] text-white dark:bg-amber-600 dark:text-white shadow-xs'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <Icon className="w-3 h-3 shrink-0" />
+                    <span>{label}</span>
+                  </button>
+                ))}
+              </div>
               <button
                 type="button"
                 onClick={handleSignOut}
-                className="vvce-pressable flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-rose-50 hover:text-rose-700 dark:hover:bg-rose-950/30 dark:hover:text-rose-300 cursor-pointer"
+                className="vvce-pressable w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-rose-50 hover:text-rose-700 dark:hover:bg-rose-950/30 dark:hover:text-rose-300 cursor-pointer"
               >
                 <LogOut className="w-3.5 h-3.5" />
                 Sign Out
@@ -1311,7 +1363,7 @@ export default function App() {
                     theme={theme}
                     standaloneAudit
                     initialTab="AUDIT"
-                    onChangeTheme={setTheme}
+                    onChangeTheme={handleThemeChange}
                     onBrandingUpdated={setBranding}
                     onUserUpdated={setUser}
                   />
@@ -1334,7 +1386,7 @@ export default function App() {
                     reference={reference}
                     theme={theme}
                     initialTab={settingsTab}
-                    onChangeTheme={setTheme}
+                    onChangeTheme={handleThemeChange}
                     onBrandingUpdated={setBranding}
                     onUserUpdated={setUser}
                   />
@@ -1698,18 +1750,39 @@ export default function App() {
                     </div>
                   ))}
                 </div>
-                <div className="p-4 border-t border-slate-200 dark:border-slate-800 flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-                    className="flex-1 py-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium"
+                <div className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+                  <div
+                    role="group"
+                    aria-label="Theme mode"
+                    className="grid grid-cols-3 gap-1 p-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/60"
                   >
-                    {theme === 'dark' ? 'Light Mode' : 'Dark Mode'}
-                  </button>
+                    {(
+                      [
+                        { id: 'light', label: 'Light', icon: Sun },
+                        { id: 'dark', label: 'Dark', icon: Moon },
+                        { id: 'system', label: 'System', icon: Monitor },
+                      ] as const
+                    ).map(({ id, label, icon: Icon }) => (
+                      <button
+                        key={id}
+                        type="button"
+                        aria-pressed={theme === id}
+                        onClick={() => handleThemeChange(id)}
+                        className={`inline-flex items-center justify-center gap-1 py-2 px-2 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+                          theme === id
+                            ? 'bg-[#0F294A] text-white dark:bg-amber-600 dark:text-white shadow-xs'
+                            : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <Icon className="w-3.5 h-3.5 shrink-0" />
+                        <span>{label}</span>
+                      </button>
+                    ))}
+                  </div>
                   <button
                     type="button"
                     onClick={handleSignOut}
-                    className="flex-1 py-2.5 rounded-lg bg-rose-600 text-white text-xs font-semibold"
+                    className="w-full py-2.5 rounded-lg bg-rose-600 text-white text-xs font-semibold cursor-pointer"
                   >
                     Sign Out
                   </button>
