@@ -2401,7 +2401,8 @@ router.post('/admin/bulk/users', requireAuth, requireRoles(...ADMIN_ROLES), asyn
     const targetRows = await db.select().from(users).where(inArray(users.id, validIds));
     const safeTargets = targetRows.filter((u) => {
       if (u.id === actor.id) return false; // Never modify self
-      if (u.email.trim().toLowerCase() === 'principal@vvce.ac.in') return false; // Permanent Principal cannot be disabled or deleted
+      const lowerEmail = u.email.trim().toLowerCase();
+      if (lowerEmail === 'principal@vvce.ac.in' || lowerEmail === 'dean@vvce.ac.in') return false; // Permanent Principal & Dean cannot be disabled or deleted
       if (u.role === 'SUPER_ADMIN') return false;
       if (ADMIN_ROLES.includes(u.role as UserRole) && actor.role !== 'SUPER_ADMIN') return false;
       if (!TOP_ADMIN_ROLES.includes(actor.role) && u.departmentId !== actor.departmentId) return false;
@@ -2410,7 +2411,7 @@ router.post('/admin/bulk/users', requireAuth, requireRoles(...ADMIN_ROLES), asyn
     const safeIds = safeTargets.map((u) => u.id);
 
     if (safeIds.length === 0) {
-      return res.status(403).json({ error: 'No selected users are eligible for this bulk action (Principal, self, and admin accounts require Super Admin).' });
+      return res.status(403).json({ error: 'No selected users are eligible for this bulk action (Principal, Dean, self, and admin accounts are protected).' });
     }
 
     const touchesAdmins = safeTargets.some((u) => ADMIN_ROLES.includes(u.role as UserRole));

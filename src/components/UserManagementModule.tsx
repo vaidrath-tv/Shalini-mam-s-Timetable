@@ -35,6 +35,7 @@ import type {
 import { apiFetch } from '../lib/api';
 import {
   checkStrongPassword,
+  DEAN_EMAIL,
   generateStrongPassword,
   isAllowedCollegeEmail,
   PRINCIPAL_EMAIL,
@@ -1411,6 +1412,7 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
                         (u) =>
                           u.id !== user.id &&
                           u.email.toLowerCase() !== PRINCIPAL_EMAIL &&
+                          u.email.toLowerCase() !== DEAN_EMAIL &&
                           (!ADMIN_ROLE_SET.has(u.role) || isSuperAdmin)
                       ) &&
                       paginatedUsers
@@ -1418,6 +1420,7 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
                           (u) =>
                             u.id !== user.id &&
                             u.email.toLowerCase() !== PRINCIPAL_EMAIL &&
+                            u.email.toLowerCase() !== DEAN_EMAIL &&
                             (!ADMIN_ROLE_SET.has(u.role) || isSuperAdmin)
                         )
                         .every((u) => selectedUserIds.has(u.id))
@@ -1428,6 +1431,7 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
                         if (
                           u.id === user.id ||
                           u.email.toLowerCase() === PRINCIPAL_EMAIL ||
+                          u.email.toLowerCase() === DEAN_EMAIL ||
                           (ADMIN_ROLE_SET.has(u.role) && !isSuperAdmin)
                         ) {
                           continue;
@@ -1468,8 +1472,10 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
                 const sec = u.sectionId ? sectionMap.get(u.sectionId) : null;
                 const isStudentOrCr = u.role === 'STUDENT' || u.role === 'CR';
                 const isPrincipalRow = u.email.toLowerCase() === PRINCIPAL_EMAIL;
+                const isDeanRow = u.email.toLowerCase() === DEAN_EMAIL;
+                const isPermanentRow = isPrincipalRow || isDeanRow;
                 const isAdminRow = ADMIN_ROLE_SET.has(u.role);
-                const canManageRow = !isPrincipalRow && (!isAdminRow || isSuperAdmin);
+                const canManageRow = !isPermanentRow && (!isAdminRow || isSuperAdmin);
                 const effectiveStatus: AccountStatus = u.accountStatus || (u.active ? 'ACTIVE' : 'DISABLED');
                 const statusMeta = ACCOUNT_STATUS_META[effectiveStatus] || ACCOUNT_STATUS_META.ACTIVE;
                 const loginIdentifier = u.prn || u.employeeId || u.facultyCode;
@@ -1494,9 +1500,9 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
                     <td className="py-3.5 px-4">
                       <div className="flex items-center gap-2 flex-wrap">
                         <span className="font-semibold text-slate-900 dark:text-white">{u.fullName}</span>
-                        {isPrincipalRow && (
+                        {isPermanentRow && (
                           <span className="text-[10px] font-semibold uppercase tracking-wide text-amber-700 dark:text-amber-400">
-                            Permanent Super Admin
+                            {isPrincipalRow ? 'Permanent Super Admin' : 'Permanent Dean'}
                           </span>
                         )}
                       </div>
@@ -1579,7 +1585,7 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
                     </td>
                     <td className="py-3.5 px-4">
                       <div className="flex items-center justify-end gap-1.5 flex-wrap">
-                        {isPrincipalRow ? (
+                        {isPermanentRow ? (
                           <span className="text-[11px] text-slate-400 dark:text-slate-500 italic">
                             Protected account
                           </span>

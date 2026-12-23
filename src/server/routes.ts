@@ -56,6 +56,7 @@ import {
 import {
   ADMIN_ROLES,
   BLOCKED_PERSONAL_EMAIL_MESSAGE,
+  DEAN_EMAIL,
   MANAGED_ADMIN_ROLES,
   PRINCIPAL_EMAIL,
   STAFF_ROLES,
@@ -64,6 +65,8 @@ import {
   generateSecureTempPassword,
   hashPassword,
   isAllowedCollegeEmail,
+  isDeanAccount,
+  isPermanentAccount,
   isPrincipalAccount,
   issueSessionToken,
   normalizeDob,
@@ -412,6 +415,8 @@ router.post('/auth/login', authRateLimiter(40, 15 * 60 * 1000), async (req, res:
       return res.status(403).json({
         error: isPrincipalAccount(user)
           ? 'Principal Super Admin account is not yet configured. Set PRINCIPAL_INITIAL_PASSWORD in the server environment and restart.'
+          : isDeanAccount(user)
+          ? 'Permanent Dean account is not yet configured. Set DEAN_INITIAL_PASSWORD in the server environment and restart.'
           : 'No active password is set for this account. Use Forgot password or ask VVCE Administration to issue a one-time password.',
       });
     }
@@ -620,7 +625,7 @@ async function handleForgotPassword(req: AuthRequest, res: Response) {
     }
 
     const isActive = matchedUser.active && (!matchedUser.accountStatus || matchedUser.accountStatus === 'ACTIVE');
-    if (!isActive && !isPrincipalAccount(matchedUser)) {
+    if (!isActive && !isPermanentAccount(matchedUser)) {
       await writeAudit({
         action: 'FORGOT_PASSWORD_REQUEST',
         entityType: 'user',
@@ -5453,6 +5458,8 @@ router.patch('/users/:id', requireAuth, requireRoles(...ADMIN_ROLES), async (req
     if (!existing) return res.status(404).json({ error: 'User account not found.' });
 
     const targetIsPrincipal = isPrincipalAccount(existing);
+    const targetIsDean = isDeanAccount(existing);
+    const targetIsPermanent = isPermanentAccount(existing);
     const targetIsAdmin = ADMIN_ROLES.includes(existing.role as UserRole);
     const isTopAdmin = TOP_ADMIN_ROLES.includes(actor.role);
 
@@ -5477,6 +5484,9 @@ router.patch('/users/:id', requireAuth, requireRoles(...ADMIN_ROLES), async (req
       const cleanEmail = b.email.trim().toLowerCase();
       if (targetIsPrincipal && cleanEmail !== PRINCIPAL_EMAIL) {
         return res.status(403).json({ error: 'The Principal Super Admin email address cannot be changed.' });
+      }
+      if (targetIsDean && cleanEmail !== DEAN_EMAIL) {
+        return res.status(403).json({ error: 'The permanent Dean email address cannot be changed.' });
       }
       if (!isAllowedCollegeEmail(cleanEmail)) {
         return res.status(400).json({ error: 'Only official @vvce.ac.in college emails are allowed.' });
@@ -5536,6 +5546,9 @@ router.patch('/users/:id', requireAuth, requireRoles(...ADMIN_ROLES), async (req
       if (targetIsPrincipal && nextRole !== 'SUPER_ADMIN') {
         return res.status(403).json({ error: 'The Principal Super Admin role cannot be changed.' });
       }
+      if (targetIsDean && nextRole !== 'DEAN') {
+        return res.status(403).json({ error: 'The permanent Dean role cannot be changed.' });
+      }
       if (ADMIN_ROLES.includes(nextRole) && actor.role !== 'SUPER_ADMIN') {
         return res.status(403).json({ error: 'Only the Super Admin can assign administrator roles.' });
       }
@@ -5561,8 +5574,12 @@ router.patch('/users/:id', requireAuth, requireRoles(...ADMIN_ROLES), async (req
       updates.mustResetPassword = Boolean(b.mustResetPassword);
     }
     if (b.active !== undefined) {
-      if (targetIsPrincipal && !b.active) {
-        return res.status(403).json({ error: 'The Principal Super Admin account is permanent and cannot be disabled.' });
+      if (targetIsPermanent && !b.active) {
+        return res.status(403).json({
+          error: targetIsPrincipal
+            ? 'The Principal Super Admin account is permanent and cannot be disabled.'
+            : 'The Dean account is permanent and cannot be disabled.',
+        });
       }
       if (id === actor.id && !b.active) {
         return res.status(400).json({ error: 'You cannot deactivate your own currently signed-in account.' });
@@ -5644,9 +5661,11 @@ router.delete('/users/:id', requireAuth, requireRoles(...TOP_ADMIN_ROLES), async
     const [existing] = await db.select().from(users).where(eq(users.id, id)).limit(1);
     if (!existing) return res.status(404).json({ error: 'User account not found.' });
 
-    if (isPrincipalAccount(existing)) {
+    if (isPermanentAccount(existing)) {
       return res.status(403).json({
-        error: 'The Principal Super Admin account (principal@vvce.ac.in) is permanent and cannot be deleted.',
+        error: isPrincipalAccount(existing)
+          ? 'The Principal Super Admin account (principal@vvce.ac.in) is permanent and cannot be deleted.'
+          : 'The Dean account (dean@vvce.ac.in) is permanent and cannot be deleted.',
       });
     }
 
@@ -5824,9 +5843,11 @@ router.patch('/users/:id/access-status', requireAuth, requireRoles(...ADMIN_ROLE
     const [existing] = await db.select().from(users).where(eq(users.id, id)).limit(1);
     if (!existing) return res.status(404).json({ error: 'User account not found.' });
 
-    if (isPrincipalAccount(existing) && nextStatus !== 'ACTIVE') {
+    if (isPermanentAccount(existing) && nextStatus !== 'ACTIVE') {
       return res.status(403).json({
-        error: 'The Principal Super Admin account (principal@vvce.ac.in) is permanent and cannot be disabled.',
+        error: isPrincipalAccount(existing)
+          ? 'The Principal Super Admin account (principal@vvce.ac.in) is permanent and cannot be disabled.'
+          : 'The Dean account (dean@vvce.ac.in) is permanent and cannot be disabled.',
       });
     }
 
@@ -5944,7 +5965,7 @@ router.post('/users/bulk-disable-prn', requireAuth, requireRoles(...ADMIN_ROLES)
         notFoundIds.push(key);
         continue;
       }
-      if (target.id === actor.id || isPrincipalAccount(target) || target.role === 'SUPER_ADMIN') {
+      if (target.id === actor.id || isPermanentAccount(target) || target.role === 'SUPER_ADMIN') {
         skippedIds.push(`${key} (protected account)`);
         continue;
       }
@@ -6466,9 +6487,11 @@ router.patch('/users/:id/role', requireAuth, requireRoles(...ADMIN_ROLES), async
     const [existing] = await db.select().from(users).where(eq(users.id, id)).limit(1);
     if (!existing) return res.status(404).json({ error: 'User not found.' });
 
-    if (isPrincipalAccount(existing)) {
+    if (isPermanentAccount(existing)) {
       return res.status(403).json({
-        error: 'The Principal Super Admin account is permanent and cannot be modified or disabled.',
+        error: isPrincipalAccount(existing)
+          ? 'The Principal Super Admin account is permanent and cannot be modified or disabled.'
+          : 'The Dean account is permanent and cannot be modified or disabled.',
       });
     }
 

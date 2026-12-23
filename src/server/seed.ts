@@ -23,12 +23,13 @@ import {
 } from '../db/schema.ts';
 import {
   BLOCKED_PERSONAL_EMAIL_MESSAGE,
+  DEAN_EMAIL,
   PRINCIPAL_EMAIL,
   hashPassword,
   isAllowedCollegeEmail,
   verifyPassword,
 } from './auth.ts';
-import { resolvePrincipalPasswordPatch } from './passwordService.ts';
+import { resolveLeadershipPasswordPatch, resolvePrincipalPasswordPatch } from './passwordService.ts';
 
 export const DEFAULT_VVCE_LOGO_URL = '/assets/aistudio/image_8a9db344.png';
 const LEGACY_GENERATED_LOGO_URL = '/src/assets/images/vvce_official_logo_1795737770589.jpg';
@@ -102,8 +103,8 @@ async function syncExistingPilotUpgrades(): Promise<void> {
       .catch((err) => console.error('Demo user cleanup warning:', err));
   }
 
-  // 1c. Ensure the permanent Principal Super Admin account exists (never hardcoded password)
-  await ensurePrincipalSuperAdmin();
+  // 1c. Ensure the permanent Principal & Dean accounts exist (never hardcoded passwords)
+  await ensurePermanentLeadershipAccounts();
 
   // 1d. Normalize any legacy PRNs containing internal whitespace into continuous PRNs
   const allUsersForPrn = await db.select({ id: users.id, prn: users.prn }).from(users);
@@ -894,6 +895,89 @@ export async function ensurePrincipalSuperAdmin(): Promise<typeof users.$inferSe
     .returning();
 
   return created;
+}
+
+export async function ensurePermanentDean(): Promise<typeof users.$inferSelect> {
+  const existing = await db
+    .select()
+    .from(users)
+    .where(sql`LOWER(${users.email}) = ${DEAN_EMAIL}`)
+    .limit(1);
+
+  const initialPassword = process.env.DEAN_INITIAL_PASSWORD;
+
+  if (existing[0]) {
+    const row = existing[0];
+    const patch: Partial<typeof users.$inferInsert> = {};
+    if (row.role !== 'DEAN') patch.role = 'DEAN';
+    if (!row.active) patch.active = true;
+    if (row.accountStatus !== 'ACTIVE') patch.accountStatus = 'ACTIVE';
+    if (row.isDemo) patch.isDemo = false;
+    if (!row.employeeId) patch.employeeId = 'VVCE-DEAN';
+
+    const resolved = resolveLeadershipPasswordPatch(
+      Boolean(row.passwordHash),
+      initialPassword,
+      'DEAN_INITIAL_PASSWORD',
+      'Permanent Dean'
+    );
+    if (resolved.error) {
+      console.error(resolved.error);
+    } else if (resolved.warning && !row.passwordHash) {
+      console.warn(resolved.warning);
+    }
+    Object.assign(patch, resolved.patch);
+
+    if (Object.keys(patch).length > 0) {
+      const [updated] = await db.update(users).set(patch).where(eq(users.id, row.id)).returning();
+      return updated || row;
+    }
+    return row;
+  }
+
+  const resolved = resolveLeadershipPasswordPatch(
+    false,
+    initialPassword,
+    'DEAN_INITIAL_PASSWORD',
+    'Permanent Dean'
+  );
+  if (resolved.error) {
+    console.error(resolved.error);
+  } else if (resolved.warning) {
+    console.warn(resolved.warning);
+  }
+
+  const [created] = await db
+    .insert(users)
+    .values({
+      email: DEAN_EMAIL,
+      employeeId: 'VVCE-DEAN',
+      fullName: 'Dean, VVCE',
+      role: 'DEAN',
+      passwordHash: resolved.patch.passwordHash ?? null,
+      tempPasswordExpiresAt: null,
+      mustResetPassword: true,
+      academicYear: '2026-27',
+      accountStatus: 'ACTIVE',
+      tokenVersion: 1,
+      preferences: {
+        designation: 'Dean, VVCE',
+      },
+      active: true,
+      isDemo: false,
+    })
+    .returning();
+
+  return created;
+}
+
+export async function ensurePermanentLeadershipAccounts(): Promise<{
+  principal: typeof users.$inferSelect;
+  dean: typeof users.$inferSelect;
+}> {
+  const principal = await ensurePrincipalSuperAdmin();
+  const dean = await ensurePermanentDean();
+  return { principal, dean };
 }
 
 async function ensureOnboardingUpgradesSeeded(): Promise<void> {

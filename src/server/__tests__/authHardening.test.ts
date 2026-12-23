@@ -6,7 +6,11 @@ import {
   evaluateDatabaseConfig,
 } from '../../db/config.ts';
 import {
+  DEAN_EMAIL,
+  PRINCIPAL_EMAIL,
   generateSecureTempPassword,
+  isDeanAccount,
+  isPermanentAccount,
   validateStrongPassword,
   verifyPassword,
 } from '../auth.ts';
@@ -16,6 +20,7 @@ import {
   deliverOneTimePasswordEmail,
   isOneTimePasswordExpired,
   issueOneTimePasswordExpiry,
+  resolveLeadershipPasswordPatch,
   resolvePrincipalPasswordPatch,
 } from '../passwordService.ts';
 
@@ -232,3 +237,32 @@ describe('Principal account hardening', () => {
     expect(migrationSql).toContain("principal@vvce.ac.in");
   });
 });
+
+describe('Permanent Dean account protection', () => {
+  it('recognizes both principal@vvce.ac.in and dean@vvce.ac.in as permanent accounts', () => {
+    expect(isPermanentAccount({ email: PRINCIPAL_EMAIL })).toBe(true);
+    expect(isPermanentAccount({ email: DEAN_EMAIL })).toBe(true);
+    expect(isDeanAccount({ email: 'DEAN@VVCE.AC.IN' })).toBe(true);
+    expect(isPermanentAccount({ email: 'hod.aiml@vvce.ac.in' })).toBe(false);
+  });
+
+  it('initializes Dean strictly from strong DEAN_INITIAL_PASSWORD with forced first-login change', () => {
+    const initial = 'D3an!Pass@VVCE2026';
+    const res = resolveLeadershipPasswordPatch(false, initial, 'DEAN_INITIAL_PASSWORD', 'Permanent Dean');
+    expect(res.error).toBeUndefined();
+    expect(res.warning).toBeUndefined();
+    expect(res.patch.mustResetPassword).toBe(true);
+    expect(typeof res.patch.passwordHash).toBe('string');
+    expect(verifyPassword(initial, res.patch.passwordHash)).toBe(true);
+  });
+
+  it('warns without setting a password when DEAN_INITIAL_PASSWORD is missing and never overwrites existing password', () => {
+    const missing = resolveLeadershipPasswordPatch(false, '', 'DEAN_INITIAL_PASSWORD', 'Permanent Dean');
+    expect(missing.patch).toEqual({});
+    expect(missing.warning).toMatch(/DEAN_INITIAL_PASSWORD/);
+
+    const existing = resolveLeadershipPasswordPatch(true, 'Other!Pass99', 'DEAN_INITIAL_PASSWORD', 'Permanent Dean');
+    expect(existing.patch).toEqual({});
+  });
+});
+

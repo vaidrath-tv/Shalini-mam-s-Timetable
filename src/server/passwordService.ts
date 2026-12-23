@@ -106,15 +106,18 @@ export interface PrincipalPasswordResolution {
 }
 
 /**
- * Resolves Principal Super Admin password provisioning purely from PRINCIPAL_INITIAL_PASSWORD.
- * - Never exposes a public setup flow.
+ * Resolves permanent leadership account (Principal / Dean) password provisioning
+ * purely from a server environment variable.
+ * - Never exposes a public setup flow or hardcoded default password.
  * - Sets passwordHash ONLY when the account has no password yet (never overwrites a password
- *   the Principal has already changed on subsequent restarts).
+ *   the account holder has already changed on subsequent restarts).
  * - Always forces password change at first login (mustResetPassword: true).
  */
-export function resolvePrincipalPasswordPatch(
+export function resolveLeadershipPasswordPatch(
   existingHasPassword: boolean,
-  envPassword: string | undefined
+  envPassword: string | undefined,
+  envVarName: string,
+  accountLabel: string
 ): PrincipalPasswordResolution {
   if (existingHasPassword) {
     return { patch: {} };
@@ -124,8 +127,7 @@ export function resolvePrincipalPasswordPatch(
   if (!trimmed) {
     return {
       patch: {},
-      warning:
-        'PRINCIPAL_INITIAL_PASSWORD is not set. Principal Super Admin sign-in remains disabled until PRINCIPAL_INITIAL_PASSWORD is configured in the server environment.',
+      warning: `${envVarName} is not set. ${accountLabel} sign-in remains disabled until ${envVarName} is configured in the server environment.`,
     };
   }
 
@@ -133,7 +135,7 @@ export function resolvePrincipalPasswordPatch(
   if (strengthErr) {
     return {
       patch: {},
-      error: `PRINCIPAL_INITIAL_PASSWORD does not meet strong password requirements (${strengthErr}). Principal sign-in remains disabled.`,
+      error: `${envVarName} does not meet strong password requirements (${strengthErr}). ${accountLabel} sign-in remains disabled.`,
     };
   }
 
@@ -146,4 +148,19 @@ export function resolvePrincipalPasswordPatch(
       lockedUntil: null,
     },
   };
+}
+
+/**
+ * Resolves Principal Super Admin password provisioning purely from PRINCIPAL_INITIAL_PASSWORD.
+ */
+export function resolvePrincipalPasswordPatch(
+  existingHasPassword: boolean,
+  envPassword: string | undefined
+): PrincipalPasswordResolution {
+  return resolveLeadershipPasswordPatch(
+    existingHasPassword,
+    envPassword,
+    'PRINCIPAL_INITIAL_PASSWORD',
+    'Principal Super Admin'
+  );
 }

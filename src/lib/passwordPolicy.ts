@@ -1,5 +1,6 @@
 export const ALLOWED_EMAIL_DOMAIN = '@vvce.ac.in';
 export const PRINCIPAL_EMAIL = 'principal@vvce.ac.in';
+export const DEAN_EMAIL = 'dean@vvce.ac.in';
 export const BLOCKED_PERSONAL_EMAIL_MESSAGE =
   'You are not a student/faculty of VVCE. Please use your VVCE PRN or college email.';
 

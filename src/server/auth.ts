@@ -30,6 +30,7 @@ export const MANAGED_ADMIN_ROLES: UserRole[] = ['COLLEGE_ADMIN', 'DEAN', 'DEPT_A
 export const STAFF_ROLES: UserRole[] = ['SUPER_ADMIN', 'COLLEGE_ADMIN', 'DEAN', 'DEPT_ADMIN', 'HOD', 'FACULTY'];
 
 export const PRINCIPAL_EMAIL = 'principal@vvce.ac.in';
+export const DEAN_EMAIL = 'dean@vvce.ac.in';
 export const PRINCIPAL_LOGIN_ALIASES = new Set([
   'principal@vvce.ac.in',
   'principle@vvce.ac.in',
@@ -49,6 +50,14 @@ export function normalizeLoginIdentifier(raw: string): string {
 
 export function isPrincipalAccount(user: { email?: string | null } | null | undefined): boolean {
   return Boolean(user?.email && user.email.trim().toLowerCase() === PRINCIPAL_EMAIL);
+}
+
+export function isDeanAccount(user: { email?: string | null } | null | undefined): boolean {
+  return Boolean(user?.email && user.email.trim().toLowerCase() === DEAN_EMAIL);
+}
+
+export function isPermanentAccount(user: { email?: string | null } | null | undefined): boolean {
+  return isPrincipalAccount(user) || isDeanAccount(user);
 }
 
 export function isAllowedCollegeEmail(email: string | null | undefined): boolean {

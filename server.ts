@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ensureLocalSchemaReady } from './src/db/index.ts';
 import apiRouter from './src/server/routes.ts';
-import { ensurePrincipalSuperAdmin } from './src/server/seed.ts';
+import { ensurePermanentLeadershipAccounts } from './src/server/seed.ts';
 import { startEventLifecycleScheduler } from './src/server/improvementsRoutes.ts';
 import { startExamReminderScheduler } from './src/server/examService.ts';
 
@@ -16,7 +16,7 @@ const __dirname = path.dirname(__filename);
 async function startServer() {
   // Fail fast at startup if the persistent database is missing or unreachable (no PGlite fallback in production).
   await ensureLocalSchemaReady();
-  await ensurePrincipalSuperAdmin();
+  await ensurePermanentLeadershipAccounts();
 
   const app = express();
   const httpServer = http.createServer(app);
