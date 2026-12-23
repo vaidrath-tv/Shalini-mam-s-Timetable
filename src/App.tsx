@@ -65,6 +65,7 @@ import {
   apiFetch,
   cacheOfflineEvents,
   cacheOfflineTimetable,
+  clearOfflineCaches,
   readOfflineEvents,
   readOfflineTimetable,
   setSessionToken,
@@ -403,6 +404,7 @@ export default function App() {
     setEntries([]);
     setEvents([]);
     setNotifications([]);
+    clearOfflineCaches();
     try {
       await signOutGoogle();
     } catch {

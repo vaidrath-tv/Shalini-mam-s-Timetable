@@ -9,13 +9,16 @@ export function getSessionToken(): string | null {
   return memorySessionToken;
 }
 
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+
 export async function apiFetch<T = unknown>(
   path: string,
   options: RequestInit = {}
 ): Promise<T> {
-  const { headers: customHeaders, ...rest } = options;
+  const { headers: customHeaders, signal: externalSignal, ...rest } = options;
+  const isFormData = typeof FormData !== 'undefined' && rest.body instanceof FormData;
   const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
+    ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
     ...((customHeaders as Record<string, string>) || {}),
   };
 
@@ -23,10 +26,44 @@ export async function apiFetch<T = unknown>(
     headers.Authorization = `Bearer ${memorySessionToken}`;
   }
 
-  const res = await fetch(path, {
-    ...rest,
-    headers,
-  });
+  const controller = new AbortController();
+  let timedOut = false;
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, DEFAULT_REQUEST_TIMEOUT_MS);
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      clearTimeout(timeoutId);
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      ...rest,
+      headers,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (timedOut) {
+      const timeoutErr = new Error('Request timed out. Please check your connection and try again.') as Error & {
+        status?: number;
+      };
+      timeoutErr.status = 408;
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeoutId);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  }
 
   if (res.headers.get('content-type')?.includes('text/calendar')) {
     return (await res.text()) as unknown as T;
@@ -37,7 +74,7 @@ export async function apiFetch<T = unknown>(
     const fallbackByStatus: Record<number, string> = {
       401: 'Invalid credentials.',
       403: 'Account does not have the required permission.',
-      404: 'Account not found.',
+      404: 'Resource not found.',
       500: 'Internal server error. Please try again later.',
     };
     const errMsg =
@@ -55,6 +92,15 @@ export async function apiFetch<T = unknown>(
 // Offline read-only cache for non-sensitive timetable & saved events (PWA offline viewing)
 const OFFLINE_TIMETABLE_KEY = 'vvce_offline_timetable_v1';
 const OFFLINE_EVENTS_KEY = 'vvce_offline_events_v1';
+
+export function clearOfflineCaches() {
+  try {
+    window.localStorage.removeItem(OFFLINE_TIMETABLE_KEY);
+    window.localStorage.removeItem(OFFLINE_EVENTS_KEY);
+  } catch {
+    // Ignore storage access errors
+  }
+}
 
 export function cacheOfflineTimetable(data: unknown) {
   try {

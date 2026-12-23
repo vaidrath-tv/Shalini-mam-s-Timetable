@@ -867,11 +867,12 @@ router.patch('/auth/preferences', requireAuth, async (req: AuthRequest, res: Res
 
     const existing = ((row.preferences as Record<string, unknown>) || {});
     const incoming = (preferences && typeof preferences === 'object' ? { ...preferences } : {}) as Record<string, unknown>;
-    // Prevent clients from overwriting server-managed security/profile keys via preferences
+    // Prevent clients from overwriting server-managed security/profile/capability keys via preferences
     delete incoming.aadhaarHash;
     delete incoming.aadhaarLast4;
     delete incoming.phone;
     delete incoming.designation;
+    delete incoming.capabilities;
 
     const merged = { ...existing, ...incoming };
     const [updated] = await db.update(users).set({ preferences: merged }).where(eq(users.id, row.id)).returning();
@@ -2282,6 +2283,20 @@ router.get('/timetable/free-time', requireAuth, async (req: AuthRequest, res: Re
   }
 });
 
+function assertTimetableDeptScope(
+  actor: AuthRequest['authUser'],
+  targetDepartmentId: number | null | undefined
+): string | null {
+  if (!actor) return 'Authentication required.';
+  if (actor.role === 'HOD' || actor.role === 'DEPT_ADMIN') {
+    if (!actor.departmentId) return 'Your account is not assigned to a department.';
+    if (!targetDepartmentId || Number(targetDepartmentId) !== actor.departmentId) {
+      return 'Department Admins and HODs can only manage timetables for their own department.';
+    }
+  }
+  return null;
+}
+
 router.post('/timetable/generate', requireAuth, requireRoles(...ADMIN_ROLES), async (req: AuthRequest, res: Response) => {
   try {
     const { sectionId, preserveLocked = true, commit = false, versionLabel, overrides } = req.body || {};
@@ -2289,6 +2304,8 @@ router.post('/timetable/generate', requireAuth, requireRoles(...ADMIN_ROLES), as
     const maps = await loadSchedulingMaps();
     const sec = maps.allSections.find((s) => s.id === secId);
     if (!sec) return res.status(404).json({ error: 'Section not found.' });
+    const deptScopeErr = assertTimetableDeptScope(req.authUser, sec.departmentId);
+    if (deptScopeErr) return res.status(403).json({ error: deptScopeErr });
 
     const timing = maps.allTimings.find((t) => t.groupName === sec.timingGroup) || maps.allTimings[0];
     const secSubjects = maps.allSubjects.filter(
@@ -2394,42 +2411,6 @@ router.post('/timetable/generate', requireAuth, requireRoles(...ADMIN_ROLES), as
         });
       }
 
-      // Persist section's faculty assignments (preserving locked + saving audited overrides)
-      await db
-        .delete(facultyAssignments)
-        .where(and(eq(facultyAssignments.sectionId, sec.id), eq(facultyAssignments.isLocked, false)));
-      for (const rec of allocResult.allocations) {
-        if (rec.assignedFacultyId && !rec.isLocked) {
-          await db.insert(facultyAssignments).values({
-            facultyId: rec.assignedFacultyId,
-            subjectId: rec.subjectId,
-            sectionId: sec.id,
-            labBatch: rec.labBatch,
-            assignedHours: rec.requiredHours,
-            isLocked: Boolean(rec.isOverride),
-            isOverride: Boolean(rec.isOverride),
-            overrideReason: rec.overrideReason ?? null,
-            assignedBy: req.authUser!.id,
-          });
-          if (rec.isOverride) {
-            await writeAudit({
-              actor: req.authUser,
-              action: 'FACULTY_LIMIT_OVERRIDE',
-              entityType: 'faculty_assignment',
-              entityId: `${sec.id}:${rec.subjectId}`,
-              afterState: {
-                facultyId: rec.assignedFacultyId,
-                facultyName: rec.assignedFacultyName,
-                subjectCode: rec.subjectCode,
-                sectionId: sec.id,
-                overrideReason: rec.overrideReason,
-              },
-              summary: `Admin override during timetable generation: ${rec.assignedFacultyName} -> ${rec.subjectCode} (Sem ${sec.semester}-${sec.name}). Reason: ${rec.overrideReason}`,
-            });
-          }
-        }
-      }
-
       const prevEntries = allEntries.filter((e) => e.sectionId === sec.id);
       const prevVersions = await db
         .select()
@@ -2438,48 +2419,90 @@ router.post('/timetable/generate', requireAuth, requireRoles(...ADMIN_ROLES), as
         .orderBy(desc(timetableVersions.versionNumber));
       const nextNum = (prevVersions[0]?.versionNumber ?? 0) + 1;
 
-      const [ver] = await db
-        .insert(timetableVersions)
-        .values({
-          versionNumber: nextNum,
-          label: versionLabel || `Auto-Generated v${nextNum} — Sem ${sec.semester}-${sec.name}`,
-          departmentId: sec.departmentId,
-          semester: sec.semester,
-          sectionId: sec.id,
-          status: 'PUBLISHED',
-          qualityScore: genResult.qualityScore,
-          summary: `Scheduled ${genResult.metrics.scheduledHours}/${genResult.metrics.totalRequiredHours} hrs with quality score ${genResult.qualityScore}/100.`,
-          snapshot: prevEntries,
-          createdBy: req.authUser!.id,
-          publishedAt: new Date(),
-        })
-        .returning();
+      const ver = await db.transaction(async (tx) => {
+        // Persist section's faculty assignments atomically (preserving locked + saving audited overrides)
+        await tx
+          .delete(facultyAssignments)
+          .where(and(eq(facultyAssignments.sectionId, sec.id), eq(facultyAssignments.isLocked, false)));
+        for (const rec of allocResult.allocations) {
+          if (rec.assignedFacultyId && !rec.isLocked) {
+            await tx.insert(facultyAssignments).values({
+              facultyId: rec.assignedFacultyId,
+              subjectId: rec.subjectId,
+              sectionId: sec.id,
+              labBatch: rec.labBatch,
+              assignedHours: rec.requiredHours,
+              isLocked: Boolean(rec.isOverride),
+              isOverride: Boolean(rec.isOverride),
+              overrideReason: rec.overrideReason ?? null,
+              assignedBy: req.authUser!.id,
+            });
+          }
+        }
+
+        const [createdVer] = await tx
+          .insert(timetableVersions)
+          .values({
+            versionNumber: nextNum,
+            label: versionLabel || `Auto-Generated v${nextNum} — Sem ${sec.semester}-${sec.name}`,
+            departmentId: sec.departmentId,
+            semester: sec.semester,
+            sectionId: sec.id,
+            status: 'PUBLISHED',
+            qualityScore: genResult.qualityScore,
+            summary: `Scheduled ${genResult.metrics.scheduledHours}/${genResult.metrics.totalRequiredHours} hrs with quality score ${genResult.qualityScore}/100.`,
+            snapshot: prevEntries,
+            createdBy: req.authUser!.id,
+            publishedAt: new Date(),
+          })
+          .returning();
+
+        await tx.delete(timetableEntries).where(eq(timetableEntries.sectionId, sec.id));
+        if (genResult.entries.length > 0) {
+          await tx.insert(timetableEntries).values(
+            genResult.entries.map((e) => ({
+              versionId: createdVer.id,
+              departmentId: e.departmentId,
+              semester: e.semester,
+              sectionId: e.sectionId,
+              labBatch: e.labBatch ?? null,
+              dayOfWeek: e.dayOfWeek,
+              slotIndex: e.slotIndex,
+              startTime: e.startTime,
+              endTime: e.endTime,
+              durationSlots: e.durationSlots,
+              entryType: e.entryType,
+              subjectId: e.subjectId ?? null,
+              facultyId: e.facultyId ?? null,
+              roomId: e.roomId ?? null,
+              title: e.title,
+              isLocked: Boolean(e.isLocked),
+              isCancelled: false,
+              updatedBy: req.authUser!.id,
+            }))
+          );
+        }
+        return createdVer;
+      });
       publishedVersion = ver;
 
-      await db.delete(timetableEntries).where(eq(timetableEntries.sectionId, sec.id));
-      if (genResult.entries.length > 0) {
-        await db.insert(timetableEntries).values(
-          genResult.entries.map((e) => ({
-            versionId: ver.id,
-            departmentId: e.departmentId,
-            semester: e.semester,
-            sectionId: e.sectionId,
-            labBatch: e.labBatch ?? null,
-            dayOfWeek: e.dayOfWeek,
-            slotIndex: e.slotIndex,
-            startTime: e.startTime,
-            endTime: e.endTime,
-            durationSlots: e.durationSlots,
-            entryType: e.entryType,
-            subjectId: e.subjectId ?? null,
-            facultyId: e.facultyId ?? null,
-            roomId: e.roomId ?? null,
-            title: e.title,
-            isLocked: Boolean(e.isLocked),
-            isCancelled: false,
-            updatedBy: req.authUser!.id,
-          }))
-        );
+      for (const rec of allocResult.allocations) {
+        if (rec.assignedFacultyId && !rec.isLocked && rec.isOverride) {
+          await writeAudit({
+            actor: req.authUser,
+            action: 'FACULTY_LIMIT_OVERRIDE',
+            entityType: 'faculty_assignment',
+            entityId: `${sec.id}:${rec.subjectId}`,
+            afterState: {
+              facultyId: rec.assignedFacultyId,
+              facultyName: rec.assignedFacultyName,
+              subjectCode: rec.subjectCode,
+              sectionId: sec.id,
+              overrideReason: rec.overrideReason,
+            },
+            summary: `Admin override during timetable generation: ${rec.assignedFacultyName} -> ${rec.subjectCode} (Sem ${sec.semester}-${sec.name}). Reason: ${rec.overrideReason}`,
+          });
+        }
       }
 
       const dept = maps.deptMap.get(sec.departmentId);
@@ -2596,13 +2619,20 @@ router.post('/timetable/entries', requireAuth, requireRoles(...ADMIN_ROLES), asy
     const maps = await loadSchedulingMaps();
     const sec = maps.allSections.find((s) => s.id === Number(b.sectionId));
     if (!sec) return res.status(400).json({ error: 'Valid section is required.' });
+    const deptScopeErr = assertTimetableDeptScope(req.authUser, sec.departmentId);
+    if (deptScopeErr) return res.status(403).json({ error: deptScopeErr });
     const slots = maps.slotsByGroup.get(sec.timingGroup) || [];
     const slot = slots.find((s) => s.index === Number(b.slotIndex));
     if (!slot) return res.status(400).json({ error: 'Invalid timing slot.' });
     if (slot.isBreak) return res.status(400).json({ error: `Cannot schedule during ${slot.label}.` });
 
-    const dur = Math.max(1, Number(b.durationSlots) || 1);
-    const endSlot = slots.find((s) => s.index === slot.index + dur - 1) || slot;
+    const dur = Math.max(1, Math.floor(Number(b.durationSlots) || 1));
+    const endSlot = slots.find((s) => s.index === slot.index + dur - 1);
+    if (!endSlot) {
+      return res.status(400).json({
+        error: `Duration of ${dur} slot(s) starting at ${slot.label} extends beyond the configured teaching day.`,
+      });
+    }
 
     const candidate: SchedulerEntry = {
       departmentId: sec.departmentId,
@@ -2767,6 +2797,8 @@ router.put('/timetable/entries/:id', requireAuth, requireRoles(...ADMIN_ROLES), 
     ]);
     const before = allEntries.find((e) => e.id === id);
     if (!before) return res.status(404).json({ error: 'Timetable entry not found.' });
+    const deptScopeErr = assertTimetableDeptScope(req.authUser, before.departmentId);
+    if (deptScopeErr) return res.status(403).json({ error: deptScopeErr });
 
     const maps = await loadSchedulingMaps();
     const secGroup = maps.sectionGroupMap.get(before.sectionId) || 'B';
@@ -2775,11 +2807,19 @@ router.put('/timetable/entries/:id', requireAuth, requireRoles(...ADMIN_ROLES), 
 
     const nextSlotIdx = b.slotIndex !== undefined ? Number(b.slotIndex) : before.slotIndex;
     const targetSlot = slots.find((s) => s.index === nextSlotIdx);
-    if (targetSlot?.isBreak) {
+    if (!targetSlot) {
+      return res.status(400).json({ error: 'Invalid timing slot index.' });
+    }
+    if (targetSlot.isBreak) {
       return res.status(400).json({ error: `Cannot move class into ${targetSlot.label} (${targetSlot.startTime}–${targetSlot.endTime}).` });
     }
-    const dur = b.durationSlots !== undefined ? Math.max(1, Number(b.durationSlots)) : before.durationSlots;
-    const endSlot = slots.find((s) => s.index === nextSlotIdx + dur - 1) || targetSlot;
+    const dur = b.durationSlots !== undefined ? Math.max(1, Math.floor(Number(b.durationSlots))) : before.durationSlots;
+    const endSlot = slots.find((s) => s.index === nextSlotIdx + dur - 1);
+    if (!endSlot) {
+      return res.status(400).json({
+        error: `Duration of ${dur} slot(s) starting at ${targetSlot.label} extends beyond the configured teaching day.`,
+      });
+    }
 
     const afterDraft: SchedulerEntry = {
       ...before,
@@ -2960,6 +3000,8 @@ router.delete('/timetable/entries/:id', requireAuth, requireRoles(...ADMIN_ROLES
     const id = Number(req.params.id);
     const [existing] = await db.select().from(timetableEntries).where(eq(timetableEntries.id, id)).limit(1);
     if (!existing) return res.status(404).json({ error: 'Entry not found.' });
+    const deptScopeErr = assertTimetableDeptScope(req.authUser, existing.departmentId);
+    if (deptScopeErr) return res.status(403).json({ error: deptScopeErr });
     if (existing.isLocked) {
       return res.status(400).json({ error: 'Unlock this slot before deleting it.' });
     }
@@ -2996,32 +3038,38 @@ router.post('/timetable/versions/:id/rollback', requireAuth, requireRoles(...ADM
     if (!ver || !ver.sectionId || !Array.isArray(ver.snapshot) || ver.snapshot.length === 0) {
       return res.status(400).json({ error: 'No previous snapshot is stored for this version to roll back.' });
     }
+    const deptScopeErr = assertTimetableDeptScope(req.authUser, ver.departmentId);
+    if (deptScopeErr) return res.status(403).json({ error: deptScopeErr });
 
-    await db.delete(timetableEntries).where(eq(timetableEntries.sectionId, ver.sectionId));
     const restored = ver.snapshot as Array<Record<string, unknown>>;
-    for (const item of restored) {
-      await db.insert(timetableEntries).values({
-        departmentId: Number(item.departmentId),
-        semester: Number(item.semester),
-        sectionId: Number(item.sectionId),
-        labBatch: (item.labBatch as string) || null,
-        dayOfWeek: String(item.dayOfWeek),
-        slotIndex: Number(item.slotIndex),
-        startTime: String(item.startTime),
-        endTime: String(item.endTime),
-        durationSlots: Number(item.durationSlots) || 1,
-        entryType: String(item.entryType || 'LECTURE'),
-        subjectId: item.subjectId ? Number(item.subjectId) : null,
-        facultyId: item.facultyId ? Number(item.facultyId) : null,
-        roomId: item.roomId ? Number(item.roomId) : null,
-        title: String(item.title || 'Restored Class'),
-        isLocked: Boolean(item.isLocked),
-        isCancelled: Boolean(item.isCancelled),
-        updatedBy: req.authUser!.id,
-      });
-    }
-
-    await db.update(timetableVersions).set({ status: 'ROLLED_BACK' }).where(eq(timetableVersions.id, id));
+    await db.transaction(async (tx) => {
+      await tx.delete(timetableEntries).where(eq(timetableEntries.sectionId, ver.sectionId!));
+      await tx.insert(timetableEntries).values(
+        restored.map((item) => ({
+          departmentId: Number(item.departmentId),
+          semester: Number(item.semester),
+          sectionId: Number(item.sectionId),
+          labBatch: (item.labBatch as string) || null,
+          dayOfWeek: String(item.dayOfWeek),
+          slotIndex: Number(item.slotIndex),
+          startTime: String(item.startTime),
+          endTime: String(item.endTime),
+          durationSlots: Number(item.durationSlots) || 1,
+          entryType: String(item.entryType || 'LECTURE'),
+          subjectId: item.subjectId ? Number(item.subjectId) : null,
+          facultyId: item.facultyId ? Number(item.facultyId) : null,
+          roomId: item.roomId ? Number(item.roomId) : null,
+          title: String(item.title || 'Restored Class'),
+          notes: typeof item.notes === 'string' ? item.notes : null,
+          substitutionReason: typeof item.substitutionReason === 'string' ? item.substitutionReason : null,
+          specificDate: typeof item.specificDate === 'string' ? item.specificDate : null,
+          isLocked: Boolean(item.isLocked),
+          isCancelled: Boolean(item.isCancelled),
+          updatedBy: req.authUser!.id,
+        }))
+      );
+      await tx.update(timetableVersions).set({ status: 'ROLLED_BACK' }).where(eq(timetableVersions.id, id));
+    });
     await writeAudit({
       actor: req.authUser,
       action: 'ROLLBACK_TIMETABLE',
@@ -3824,7 +3872,17 @@ router.get('/events/:id/registrations', requireAuth, requireRoles(...STAFF_ROLES
 router.post('/events/:id/toggle', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const eventId = Number(req.params.id);
+    if (!Number.isInteger(eventId) || eventId <= 0) {
+      return res.status(400).json({ error: 'Invalid event ID.' });
+    }
     const { action } = req.body || {}; // 'register' | 'save'
+    if (action !== 'register' && action !== 'save') {
+      return res.status(400).json({ error: 'Action must be "register" or "save".' });
+    }
+    const [targetEvent] = await db.select({ id: events.id }).from(events).where(eq(events.id, eventId)).limit(1);
+    if (!targetEvent) {
+      return res.status(404).json({ error: 'Event not found.' });
+    }
     const existing = await db
       .select()
       .from(eventRegistrations)
@@ -4361,6 +4419,11 @@ router.patch('/change-requests/:id', requireAuth, async (req: AuthRequest, res: 
     if (!isAdmin && !isAssignedFaculty) {
       return res.status(403).json({
         error: 'You are not authorized to review or update this request.',
+      });
+    }
+    if (existing.requesterId === actor.id && !TOP_ADMIN_ROLES.includes(actor.role)) {
+      return res.status(403).json({
+        error: 'You cannot review or approve your own request.',
       });
     }
 

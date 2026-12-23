@@ -756,7 +756,19 @@ export function detectConflicts(
     } else if (a.durationSlots > 1) {
       for (let k = 1; k < a.durationSlots; k++) {
         const spanned = slots.find((s) => s.index === a.slotIndex + k);
-        if (spanned?.isBreak) {
+        if (!spanned) {
+          conflicts.push({
+            severity: 'ERROR',
+            code: 'BREAK_OVERLAP',
+            message: `${a.title} (${secLabel}) on ${a.dayOfWeek} extends beyond the configured teaching day (slot #${a.slotIndex + k} does not exist).`,
+            dayOfWeek: a.dayOfWeek,
+            slotIndex: a.slotIndex,
+            entryIds: a.id ? [a.id] : [],
+            overridable: false,
+          });
+          break;
+        }
+        if (spanned.isBreak) {
           conflicts.push({
             severity: 'ERROR',
             code: 'BREAK_OVERLAP',
@@ -1912,11 +1924,17 @@ export function generateConstrainedTimetable(params: {
           );
           if (adjacentSameSubject && !allowDuplicateSubjectSameDay) continue;
 
+          const homeRoomEligible =
+            explicitHomeRoom &&
+            explicitHomeRoom.capacity >= section.studentCount &&
+            isRoomTypeCompatible(task.kind, task.requiredRoomType, explicitHomeRoom.roomType).ok;
           const candidateTheoryRooms =
-            explicitHomeRoom && !matchingRooms.some((r) => r.id === explicitHomeRoom.id)
+            homeRoomEligible && explicitHomeRoom && !matchingRooms.some((r) => r.id === explicitHomeRoom.id)
               ? [explicitHomeRoom, ...matchingRooms]
               : matchingRooms;
-          const orderedRooms = homeRoomId
+          const orderedRooms = homeRoomEligible && explicitHomeRoom
+            ? [...candidateTheoryRooms].sort((a, b) => (a.id === explicitHomeRoom.id ? -1 : b.id === explicitHomeRoom.id ? 1 : 0))
+            : homeRoomId
             ? [...candidateTheoryRooms].sort((a, b) => (a.id === homeRoomId ? -1 : b.id === homeRoomId ? 1 : 0))
             : candidateTheoryRooms;
 

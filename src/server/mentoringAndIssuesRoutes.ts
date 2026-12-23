@@ -92,7 +92,10 @@ async function findFacultyForUser(userId: number, email: string) {
 }
 
 function csvEscape(v: unknown): string {
-  const s = String(v ?? '');
+  let s = String(v ?? '').replace(/\r?\n/g, ' ').trim();
+  if (/^[=+\-@\t\r]/.test(s)) {
+    s = `'${s}`;
+  }
   if (/[",\r\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
   return s;
 }
@@ -1679,6 +1682,13 @@ router.post('/mentor-meetings', requireAuth, async (req: AuthRequest, res: Respo
 
     const [mentor] = await db.select().from(facultyProfiles).where(eq(facultyProfiles.id, mentorFacultyId)).limit(1);
     if (!mentor) return res.status(404).json({ error: 'Mentor faculty not found.' });
+
+    if (actor.role === 'FACULTY' && (!viewerFac || mentor.id !== viewerFac.id)) {
+      return res.status(403).json({ error: 'Faculty members can only log mentor meetings for their own profile.' });
+    }
+    if ((actor.role === 'HOD' || actor.role === 'DEPT_ADMIN') && (!actor.departmentId || mentor.departmentId !== actor.departmentId)) {
+      return res.status(403).json({ error: 'Department Admins and HODs can only log mentor meetings for their own department.' });
+    }
 
     const meetingDate = String(req.body?.meetingDate || new Date().toISOString().slice(0, 10)).trim();
     const mode = ['IN_PERSON', 'ONLINE', 'PHONE'].includes(String(req.body?.mode || '').toUpperCase())
