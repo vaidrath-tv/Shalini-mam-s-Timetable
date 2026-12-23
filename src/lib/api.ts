@@ -69,8 +69,19 @@ export async function apiFetch<T = unknown>(
     return (await res.text()) as unknown as T;
   }
 
+  const contentType = res.headers.get('content-type') || '';
+  const isJson = contentType.includes('application/json');
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    const apiError = (data as { error?: string }).error;
+    if (!apiError && res.status === 404 && !isJson && path.startsWith('/api/')) {
+      const unreachableErr = new Error(
+        'Cannot reach the backend API (/api returned HTTP 404). Make sure the Express server (server.ts) is running and handling /api routes on this host.'
+      ) as Error & { status?: number; payload?: unknown };
+      unreachableErr.status = 404;
+      unreachableErr.payload = data;
+      throw unreachableErr;
+    }
     const fallbackByStatus: Record<number, string> = {
       401: 'Invalid credentials.',
       403: 'Account does not have the required permission.',
@@ -78,7 +89,7 @@ export async function apiFetch<T = unknown>(
       500: 'Internal server error. Please try again later.',
     };
     const errMsg =
-      (data as { error?: string }).error ||
+      apiError ||
       fallbackByStatus[res.status] ||
       `Request failed (${res.status})`;
     const err = new Error(errMsg) as Error & { status?: number; payload?: unknown };

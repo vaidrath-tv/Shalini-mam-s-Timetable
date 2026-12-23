@@ -261,6 +261,13 @@ describe('API client & permission safety', () => {
     await expect(apiFetch('/api/rooms/999')).rejects.toThrow('Resource not found.');
   });
 
+  it('reports unreachable backend API clearly on non-JSON 404 for /api/* routes', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response('<html>404 Not Found</html>', { status: 404, headers: { 'Content-Type': 'text/html' } })
+    );
+    await expect(apiFetch('/api/auth/login', { method: 'POST' })).rejects.toThrow(/Cannot reach the backend API/i);
+  });
+
   it('does not force application/json Content-Type when sending FormData', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
       new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } })
