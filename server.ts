@@ -82,9 +82,42 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+    const staticAssetPattern = /\.(?:js|mjs|css|map|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|eot|json|webmanifest|mp4)$/i;
+
+    app.use(
+      express.static(distPath, {
+        index: false,
+        setHeaders(res, filePath) {
+          const base = path.basename(filePath);
+          if (
+            base === 'index.html' ||
+            base === 'sw.js' ||
+            base === 'registerSW.js' ||
+            base === 'manifest.webmanifest'
+          ) {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+          } else if (
+            filePath.includes(`${path.sep}assets${path.sep}`) &&
+            /-[A-Za-z0-9_-]{6,}\.(?:js|css)$/i.test(base)
+          ) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          }
+        },
+      })
+    );
+
+    // Return real 404 for missing static assets instead of serving index.html (text/html),
+    // which causes browsers with X-Content-Type-Options: nosniff to drop stylesheets/scripts.
+    app.get('*', (req, res) => {
+      if (
+        req.path.startsWith('/assets/') ||
+        req.path.startsWith('/src/') ||
+        staticAssetPattern.test(req.path)
+      ) {
+        return res.status(404).type('text/plain').send('Asset not found.');
+      }
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      return res.sendFile(path.join(distPath, 'index.html'));
     });
   }
 

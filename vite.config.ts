@@ -53,7 +53,11 @@ export default defineConfig(() => {
           cleanupOutdatedCaches: true,
           skipWaiting: true,
           clientsClaim: true,
-          navigateFallbackDenylist: [/^\/api(\/|$)/],
+          navigateFallbackDenylist: [
+            /^\/api(\/|$)/,
+            /^\/assets(\/|$)/,
+            /\.(?:js|css|mjs|map|png|jpg|jpeg|svg|webp|ico|woff2?|json|webmanifest|mp4)$/i,
+          ],
           runtimeCaching: [
             {
               urlPattern: ({ url }) => url.pathname === '/api' || url.pathname.startsWith('/api/'),
@@ -80,8 +84,7 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
-          type: 'module',
+          enabled: false,
         },
       }),
       // Copies src/assets into dist/ so root-relative URLs like
