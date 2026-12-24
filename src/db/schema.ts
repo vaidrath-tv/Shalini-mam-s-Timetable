@@ -80,6 +80,17 @@ export const users = pgTable('users', {
   labBatch: text('lab_batch'),
   academicYear: text('academic_year').default('2026-27'),
   avatarUrl: text('avatar_url'),
+  profilePhotoData: text('profile_photo_data'), // Private JPG/PNG data URL (<= 1 MB), returned only to the owner
+  gender: text('gender'),
+  personalEmail: text('personal_email'),
+  address: text('address'),
+  bloodGroup: text('blood_group'),
+  emergencyContact: text('emergency_contact'),
+  qualification: text('qualification'),
+  specialization: text('specialization'),
+  experienceYears: doublePrecision('experience_years'),
+  joiningDate: text('joining_date'),
+  bio: text('bio'),
   accountStatus: text('account_status').notNull().default('ACTIVE'), // ACTIVE | DISABLED | TRANSFERRED_OUT | PASSED_OUT | SUSPENDED
   disabledReason: text('disabled_reason'),
   disabledEffectiveDate: text('disabled_effective_date'),

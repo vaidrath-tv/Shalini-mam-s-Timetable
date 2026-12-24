@@ -103,6 +103,7 @@ import {
   type TimingSlotDef,
 } from './scheduler.ts';
 import { askCampusAssistant, type AssistantContext } from './gemini.ts';
+import { toPrivateProfilePayload, validateProfileUpdatePayload } from './profileService.ts';
 
 const router = Router();
 
@@ -793,6 +794,20 @@ router.post('/auth/change-password', requireAuth, authRateLimiter(15, 15 * 60 * 
   }
 });
 
+router.get('/auth/profile', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const actor = req.authUser!;
+    const [row] = await db.select().from(users).where(eq(users.id, actor.id)).limit(1);
+    if (!row) return res.status(404).json({ error: 'User account not found.' });
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ profile: toPrivateProfilePayload(row) });
+  } catch (err) {
+    console.error('Get profile error:', err);
+    res.status(500).json({ error: 'Unable to load profile details.' });
+  }
+});
+
 router.patch('/auth/profile', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const actor = req.authUser!;
@@ -803,38 +818,59 @@ router.patch('/auth/profile', requireAuth, async (req: AuthRequest, res: Respons
       });
     }
 
-    const { phone, designation } = req.body || {};
+    const isPrincipal = actor.role === 'SUPER_ADMIN';
+    const validation = validateProfileUpdatePayload(req.body, isPrincipal);
+    if (!validation.ok) {
+      return res.status(validation.status).json({ error: validation.error });
+    }
+
     const [row] = await db.select().from(users).where(eq(users.id, actor.id)).limit(1);
     if (!row) return res.status(404).json({ error: 'User account not found.' });
 
     const existingPrefs = ((row.preferences as Record<string, unknown>) || {});
     const nextPrefs: Record<string, unknown> = { ...existingPrefs };
+    let prefsChanged = false;
 
-    if (phone !== undefined) {
-      const cleanedPhone = String(phone || '').trim().slice(0, 20);
-      nextPrefs.phone = cleanedPhone || null;
+    if ('phone' in validation.prefUpdates) {
+      nextPrefs.phone = validation.prefUpdates.phone ?? null;
+      prefsChanged = true;
     }
 
-    if (designation !== undefined) {
-      const cleanedDesig = String(designation || '').trim().slice(0, 80);
-      nextPrefs.designation = cleanedDesig || null;
+    if ('designation' in validation.prefUpdates) {
+      nextPrefs.designation = validation.prefUpdates.designation ?? null;
+      prefsChanged = true;
     }
 
-    const [updated] = await db
-      .update(users)
-      .set({ preferences: nextPrefs })
-      .where(eq(users.id, row.id))
-      .returning();
+    const updatePayload: Partial<typeof users.$inferInsert> = { ...validation.userUpdates };
+    if (prefsChanged) {
+      updatePayload.preferences = nextPrefs as typeof users.$inferInsert['preferences'];
+    }
 
+    let updated = row;
+    if (Object.keys(updatePayload).length > 0) {
+      const [saved] = await db
+        .update(users)
+        .set(updatePayload)
+        .where(eq(users.id, row.id))
+        .returning();
+      updated = saved;
+    }
+
+    // Audit only field names — never log personal values or base64 image data
+    const fieldsLabel = validation.updatedFields.length > 0 ? validation.updatedFields.join(', ') : 'none';
     await writeAudit({
       actor,
       action: 'UPDATE_PROFILE',
       entityType: 'user',
       entityId: row.id,
-      summary: `${row.email} updated their staff profile contact details.`,
+      summary: `${row.email} updated own profile fields: ${fieldsLabel}.`,
     });
 
-    res.json({ user: toAuthenticatedUser(updated) });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      user: toAuthenticatedUser(updated),
+      profile: toPrivateProfilePayload(updated),
+    });
   } catch (err) {
     console.error('Update profile error:', err);
     res.status(500).json({ error: 'Unable to update profile details.' });

@@ -1,4 +1,15 @@
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type, type GenerateContentConfig, type GenerateContentResponse } from '@google/genai';
+
+export const PRIMARY_GEMINI_MODEL = 'gemini-4-hydrogen';
+// Verified against official Gemini docs & @google/genai model reference:
+// - gemini-4-hydrogen: supports thinkingLevel LOW | MEDIUM | HIGH (default) | XHIGH (no MINIMAL, no thinkingBudget)
+// - gemini-3.8-flash:  supports thinkingLevel LOW | MEDIUM (default) | HIGH (no XHIGH, no thinkingBudget)
+// - gemini-3.5-flash-lite: supports thinkingLevel MINIMAL (default) | LOW | MEDIUM | HIGH
+export const FALLBACK_GEMINI_MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash-lite'] as const;
+export const PRIMARY_RETRY_DELAYS_MS = [1000, 3000] as const;
+
+const NON_RETRYABLE_STATUS_CODES = new Set([400, 401, 403]);
+const TRANSIENT_STATUS_CODES = new Set([429, 503]);
 
 function createGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -13,6 +24,196 @@ function createGeminiClient(): GoogleGenAI | null {
       },
     },
   });
+}
+
+function sanitizeErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? 'Unknown error');
+  return raw
+    .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_KEY]')
+    .replace(/([?&]key=)[^&\s]+/gi, '$1[REDACTED]');
+}
+
+export function extractGeminiStatusCode(err: unknown): number | null {
+  if (!err || typeof err !== 'object') {
+    if (typeof err === 'string') {
+      const m = err.match(/\b(400|401|403|404|429|500|502|503|504)\b/);
+      return m ? Number(m[1]) : null;
+    }
+    return null;
+  }
+
+  const obj = err as {
+    status?: unknown;
+    statusCode?: unknown;
+    code?: unknown;
+    message?: unknown;
+    error?: { code?: unknown; status?: unknown; message?: unknown };
+    response?: { status?: unknown };
+  };
+
+  for (const candidate of [obj.status, obj.statusCode, obj.code, obj.error?.code, obj.response?.status]) {
+    if (typeof candidate === 'number' && Number.isInteger(candidate) && candidate >= 100 && candidate <= 599) {
+      return candidate;
+    }
+    if (typeof candidate === 'string' && /^\d{3}$/.test(candidate)) {
+      return Number(candidate);
+    }
+  }
+
+  const message = typeof obj.message === 'string' ? obj.message : '';
+  const statusText = `${typeof obj.error?.status === 'string' ? obj.error.status : ''} ${typeof obj.status === 'string' ? obj.status : ''} ${message}`;
+
+  // Check JSON error payload embedded inside error.message (common in @google/genai ApiError)
+  if (message.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(message) as { error?: { code?: unknown } };
+      if (typeof parsed?.error?.code === 'number') {
+        return parsed.error.code;
+      }
+    } catch {
+      // fall through to regex inspection
+    }
+  }
+
+  const codeMatch = statusText.match(/\b(400|401|403|404|429|500|502|503|504)\b/);
+  if (codeMatch) {
+    return Number(codeMatch[1]);
+  }
+
+  if (/\b(INVALID_ARGUMENT|API_KEY_INVALID)\b/i.test(statusText)) return 400;
+  if (/\bUNAUTHENTICATED\b/i.test(statusText)) return 401;
+  if (/\bPERMISSION_DENIED\b/i.test(statusText)) return 403;
+  if (/\bRESOURCE_EXHAUSTED\b/i.test(statusText)) return 429;
+  if (/\bUNAVAILABLE\b|high demand|overloaded/i.test(statusText)) return 503;
+
+  return null;
+}
+
+export function isNonRetryableGeminiError(err: unknown): boolean {
+  const status = extractGeminiStatusCode(err);
+  return status !== null && NON_RETRYABLE_STATUS_CODES.has(status);
+}
+
+export function isTransientGeminiError(err: unknown): boolean {
+  if (isNonRetryableGeminiError(err)) return false;
+  const status = extractGeminiStatusCode(err);
+  return status !== null && TRANSIENT_STATUS_CODES.has(status);
+}
+
+export function buildConfigForModel(model: string, baseConfig: GenerateContentConfig): GenerateContentConfig {
+  const config: GenerateContentConfig = { ...baseConfig };
+
+  if (baseConfig.thinkingConfig) {
+    const thinkingConfig = { ...baseConfig.thinkingConfig };
+    // Guard against unsupported thinkingLevel values per model family (all 3 target models support LOW/MEDIUM/HIGH).
+    if (model === 'gemini-4-hydrogen' && thinkingConfig.thinkingLevel === ThinkingLevel.MINIMAL) {
+      thinkingConfig.thinkingLevel = ThinkingLevel.LOW;
+    } else if (
+      (model === 'gemini-3.8-flash' || model === 'gemini-3.5-flash-lite') &&
+      thinkingConfig.thinkingLevel === ('XHIGH' as ThinkingLevel)
+    ) {
+      thinkingConfig.thinkingLevel = ThinkingLevel.HIGH;
+    } else if (model === 'gemini-3.8-flash' && thinkingConfig.thinkingLevel === ThinkingLevel.MINIMAL) {
+      thinkingConfig.thinkingLevel = ThinkingLevel.LOW;
+    }
+    config.thinkingConfig = thinkingConfig;
+  }
+
+  return config;
+}
+
+export interface GeminiClientLike {
+  models: {
+    generateContent(params: {
+      model: string;
+      contents: string;
+      config?: GenerateContentConfig;
+    }): Promise<GenerateContentResponse>;
+  };
+}
+
+export interface GenerateWithRetryOptions {
+  primaryModel?: string;
+  fallbackModels?: readonly string[];
+  retryDelaysMs?: readonly number[];
+  sleepFn?: (ms: number) => Promise<void>;
+  logFn?: (message: string) => void;
+}
+
+const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+export async function generateContentWithRetry(
+  ai: GeminiClientLike,
+  params: {
+    contents: string;
+    config: GenerateContentConfig;
+  },
+  options: GenerateWithRetryOptions = {}
+): Promise<GenerateContentResponse> {
+  const primaryModel = options.primaryModel ?? PRIMARY_GEMINI_MODEL;
+  const fallbackModels = options.fallbackModels ?? FALLBACK_GEMINI_MODELS;
+  const retryDelaysMs = options.retryDelaysMs ?? PRIMARY_RETRY_DELAYS_MS;
+  const sleepFn = options.sleepFn ?? defaultSleep;
+  const logFn = options.logFn ?? ((msg: string) => console.warn(msg));
+
+  let lastError: unknown;
+
+  // Attempt primary model, retrying up to retryDelaysMs.length times on 503/429 only.
+  for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+    try {
+      return await ai.models.generateContent({
+        model: primaryModel,
+        contents: params.contents,
+        config: buildConfigForModel(primaryModel, params.config),
+      });
+    } catch (err: unknown) {
+      lastError = err;
+      if (isNonRetryableGeminiError(err)) {
+        throw err;
+      }
+
+      const status = extractGeminiStatusCode(err);
+      const transient = isTransientGeminiError(err);
+      const hasRetryLeft = attempt < retryDelaysMs.length;
+
+      if (transient && hasRetryLeft) {
+        const delayMs = retryDelaysMs[attempt];
+        logFn(
+          `[Gemini] ${primaryModel} returned ${status ?? 'transient error'} on attempt ${attempt + 1}; retrying in ${delayMs}ms.`
+        );
+        await sleepFn(delayMs);
+        continue;
+      }
+
+      logFn(
+        `[Gemini] ${primaryModel} failed (${status ?? 'unknown'}): ${sanitizeErrorMessage(err)}`
+      );
+      break;
+    }
+  }
+
+  // Fallback models: try each once in order (never retry 400/401/403).
+  for (const fallbackModel of fallbackModels) {
+    try {
+      logFn(`[Gemini] Falling back to ${fallbackModel}.`);
+      return await ai.models.generateContent({
+        model: fallbackModel,
+        contents: params.contents,
+        config: buildConfigForModel(fallbackModel, params.config),
+      });
+    } catch (err: unknown) {
+      lastError = err;
+      if (isNonRetryableGeminiError(err)) {
+        throw err;
+      }
+      const status = extractGeminiStatusCode(err);
+      logFn(
+        `[Gemini] Fallback model ${fallbackModel} failed (${status ?? 'unknown'}): ${sanitizeErrorMessage(err)}`
+      );
+    }
+  }
+
+  throw lastError;
 }
 
 export interface AssistantContext {
@@ -192,8 +393,7 @@ export async function askCampusAssistant(
   }USER QUESTION: ${question}`;
 
   try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
+    const response = await generateContentWithRetry(ai, {
       contents: prompt,
       config: {
         systemInstruction,
@@ -217,7 +417,7 @@ export async function askCampusAssistant(
       usedFallback: false,
     };
   } catch (err: unknown) {
-    console.error('Gemini assistant call failed, falling back to deterministic search:', err);
+    console.error('Gemini assistant call failed, falling back to deterministic search:', sanitizeErrorMessage(err));
     const fb = runDeterministicFallback(question, ctx);
     return {
       ...fb,
@@ -321,8 +521,7 @@ Sections: ${JSON.stringify(campus.sections.slice(0, 40))}
 ADMIN TIMETABLE INPUT:
 ${rawInput.slice(0, 24000)}`;
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+  const response = await generateContentWithRetry(ai, {
     contents: prompt,
     config: {
       systemInstruction,
@@ -528,8 +727,7 @@ Exam Windows: ${JSON.stringify(currentSpec.examWindows)}
 FOLLOW-UP ADMIN COMMAND:
 ${command.slice(0, 2000)}`;
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+  const response = await generateContentWithRetry(ai, {
     contents: prompt,
     config: {
       systemInstruction,

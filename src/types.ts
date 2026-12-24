@@ -60,6 +60,40 @@ export interface AuthUser {
   };
 }
 
+export interface UserProfileDetails {
+  id: number;
+  email: string;
+  employeeId: string | null;
+  prn: string | null;
+  role: UserRole;
+  accountStatus: AccountStatus;
+  lastLoginAt: string | null;
+  academicYear: string | null;
+  departmentId: number | null;
+  sectionId: number | null;
+  fullName: string;
+  designation: string | null;
+  dob: string | null;
+  gender: string | null;
+  fatherName: string | null;
+  phone: string | null;
+  personalEmail: string | null;
+  address: string | null;
+  bloodGroup: string | null;
+  emergencyContact: string | null;
+  qualification: string | null;
+  specialization: string | null;
+  experienceYears: number | null;
+  joiningDate: string | null;
+  bio: string | null;
+  profilePhotoData: string | null;
+  completion: {
+    completed: number;
+    total: number;
+    percentage: number;
+  };
+}
+
 export interface ManagedUser {
   id: number;
   prn: string | null;

@@ -666,6 +666,19 @@ CREATE INDEX IF NOT EXISTS "idx_event_registrations_user_event"
 
 CREATE INDEX IF NOT EXISTS "idx_audit_logs_created_at"
   ON "audit_logs" ("created_at" DESC);
+
+-- Migration 005: Principal personal/professional profile fields and private photo storage (PostgreSQL-persisted)
+ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "profile_photo_data" text;
+ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "gender" text;
+ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "personal_email" text;
+ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "address" text;
+ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "blood_group" text;
+ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "emergency_contact" text;
+ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "qualification" text;
+ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "specialization" text;
+ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "experience_years" double precision;
+ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "joining_date" text;
+ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "bio" text;
 `;
 
 export async function ensureLocalSchemaReady(): Promise<void> {
