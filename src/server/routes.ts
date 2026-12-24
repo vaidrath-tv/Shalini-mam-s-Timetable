@@ -90,12 +90,25 @@ import {
 import { buildAccountEmailHtml, sendMail } from './mailer.ts';
 import {
   ONE_TIME_PASSWORD_TTL_HOURS,
+  deliverDefaultPasswordNoticeEmail,
   deliverOneTimePasswordEmail,
   isOneTimePasswordExpired,
+  isPasswordMatchingDefault,
   issueOneTimePasswordExpiry,
+  resolveInitialAccountPassword,
 } from './passwordService.ts';
+import {
+  GoogleAccountError,
+  findDuplicateIdentifiers,
+  formatPrnForStorage,
+  isGoogleEmailVerified,
+  normalizeEmailKey,
+  normalizeIdentifierKey,
+  parseStudentInstitutionalEmail,
+  resolveGoogleSignInAccount,
+} from './googleAccountService.ts';
 import { adminAuth } from '../lib/firebase-admin.ts';
-import { DEFAULT_VVCE_LOGO_URL, ensureSeeded, syncGoogleUser } from './seed.ts';
+import { DEFAULT_VVCE_LOGO_URL, ensureSeeded } from './seed.ts';
 import {
   allocateFacultyAutomatically,
   analyzeTimetableImpact,
@@ -530,11 +543,18 @@ router.post('/auth/google', authRateLimiter(25, 15 * 60 * 1000), async (req, res
     }
 
     const decoded = await adminAuth.verifyIdToken(idToken);
-    if (!decoded.email) {
-      return res.status(400).json({ error: 'Google account did not return a verified email address.' });
+    if (!isGoogleEmailVerified(decoded)) {
+      await writeAudit({
+        action: 'LOGIN_BLOCKED',
+        entityType: 'auth',
+        summary: `Blocked Google Sign-In attempt with unverified email: ${decoded.email || 'missing'}.`,
+      });
+      return res.status(403).json({
+        error: 'Google account did not return a verified @vvce.ac.in email address.',
+      });
     }
 
-    const normalizedEmail = decoded.email.trim().toLowerCase();
+    const normalizedEmail = normalizeEmailKey(decoded.email);
     if (!isAllowedCollegeEmail(normalizedEmail)) {
       await writeAudit({
         action: 'LOGIN_BLOCKED',
@@ -544,27 +564,66 @@ router.post('/auth/google', authRateLimiter(25, 15 * 60 * 1000), async (req, res
       return res.status(403).json({ error: BLOCKED_PERSONAL_EMAIL_MESSAGE });
     }
 
-    let synced: typeof users.$inferSelect;
+    let resolved: Awaited<ReturnType<typeof resolveGoogleSignInAccount<typeof users.$inferSelect>>>;
     try {
-      synced = await syncGoogleUser(
-        decoded.uid,
-        normalizedEmail,
-        decoded.name || normalizedEmail.split('@')[0],
-        decoded.picture || null
-      );
+      resolved = await resolveGoogleSignInAccount({
+        uid: decoded.uid,
+        email: normalizedEmail,
+        fullName: decoded.name || null,
+        avatarUrl: decoded.picture || null,
+        emailVerified: decoded.email_verified === true,
+      });
     } catch (syncErr) {
-      const code = (syncErr as Error & { code?: string })?.code;
+      if (syncErr instanceof GoogleAccountError) {
+        await writeAudit({
+          action: 'LOGIN_BLOCKED',
+          entityType: 'auth',
+          summary: `Blocked Google Sign-In (${syncErr.code}) for ${normalizedEmail}.`,
+        });
+        return res.status(syncErr.statusCode).json({ error: syncErr.message, code: syncErr.code });
+      }
       await writeAudit({
         action: 'LOGIN_BLOCKED',
         entityType: 'auth',
-        summary: `Blocked Google Sign-In for unregistered @vvce.ac.in email: ${normalizedEmail}.`,
+        summary: `Blocked Google Sign-In for ${normalizedEmail}.`,
       });
-      if (code === 'ACCOUNT_NOT_FOUND') {
-        return res.status(404).json({
-          error: 'Account not found. This @vvce.ac.in email has not been provisioned yet. Contact VVCE Administration.',
-        });
-      }
       return res.status(403).json({ error: BLOCKED_PERSONAL_EMAIL_MESSAGE });
+    }
+
+    const synced = resolved.user;
+    if (resolved.isNew) {
+      await writeAudit({
+        action: 'GOOGLE_SIGNIN_PENDING_CREATED',
+        entityType: 'user',
+        entityId: synced.id,
+        summary: resolved.needsAdminReview
+          ? `Created pending account for admin review via Google Sign-In for ${synced.email} (no role or PRN assigned automatically).`
+          : `Created pending student account via Google Sign-In for ${synced.email} (derived PRN: ${synced.prn}, awaiting admin approval).`,
+      });
+    } else if (resolved.linkedNow || resolved.filledFields.length > 0) {
+      await writeAudit({
+        action: 'GOOGLE_ACCOUNT_LINKED',
+        entityType: 'user',
+        entityId: synced.id,
+        summary: `Linked Google identity to existing account ${synced.email}${resolved.filledFields.length ? ` (filled empty: ${resolved.filledFields.join(', ')})` : ''}. Password, role, and approval status unchanged.`,
+      });
+    }
+
+    if (synced.accountStatus === 'PENDING_APPROVAL') {
+      await writeAudit({
+        action: 'LOGIN_BLOCKED',
+        entityType: 'user',
+        entityId: synced.id,
+        summary: `Blocked Google Sign-In for pending-approval account ${synced.email}.`,
+      });
+      return res.status(403).json({
+        error: resolved.needsAdminReview
+          ? 'Your @vvce.ac.in account has been queued for admin review. No role or PRN has been assigned automatically — please wait for VVCE Administration to verify and activate your account.'
+          : 'Your @vvce.ac.in student account has been registered as pending approval with your email-verified PRN and branch. Please wait for VVCE Administration to approve and activate your account.',
+        code: 'PENDING_APPROVAL',
+        isNewPending: resolved.isNew,
+        needsAdminReview: resolved.needsAdminReview,
+      });
     }
 
     if (!synced.active || (synced.accountStatus && synced.accountStatus !== 'ACTIVE')) {
@@ -764,6 +823,9 @@ router.post('/auth/change-password', requireAuth, authRateLimiter(15, 15 * 60 * 
     }
     if (newPassword === currentPassword) {
       return res.status(400).json({ error: 'New password must be different from your current password.' });
+    }
+    if (isPasswordMatchingDefault(newPassword)) {
+      return res.status(400).json({ error: 'New password must be different from the institutional default password.' });
     }
 
     const [row] = await db.select().from(users).where(eq(users.id, req.authUser!.id)).limit(1);
@@ -4781,8 +4843,9 @@ router.patch('/change-requests/:id', requireAuth, async (req: AuthRequest, res: 
       }
       const [targetRow] = await db.select().from(users).where(eq(users.id, existing.requesterId)).limit(1);
       if (targetRow) {
-        const otp = generateSecureTempPassword(14);
-        const expiresAt = issueOneTimePasswordExpiry();
+        const passSpec = resolveInitialAccountPassword({ role: targetRow.role });
+        const otp = passSpec.password;
+        const expiresAt = passSpec.expiresAt;
         await db
           .update(users)
           .set({
@@ -4796,24 +4859,37 @@ router.patch('/change-requests/:id', requireAuth, async (req: AuthRequest, res: 
           .where(eq(users.id, targetRow.id));
 
         const loginIdDisplay = targetRow.prn || targetRow.employeeId || targetRow.email;
-        const delivery = await deliverOneTimePasswordEmail({
-          to: targetRow.email,
-          recipientName: targetRow.fullName,
-          loginId: loginIdDisplay,
-          temporaryPassword: otp,
-          expiresAt,
-          heading: 'Password Reset Approved',
-          subject: '[VVCE SmartCampus] Your One-Time Temporary Password',
-          intro: `Your password reset request #${existing.id} was approved. Use this one-time password within ${ONE_TIME_PASSWORD_TTL_HOURS} hours to sign in and set your personal password.`,
-        });
-        generatedTempPassword = delivery.deliveryStatus === 'SHOW_ONCE' ? otp : null;
+        const delivery = passSpec.usedDefaultPassword
+          ? await deliverDefaultPasswordNoticeEmail({
+              to: targetRow.email,
+              recipientName: targetRow.fullName,
+              loginId: loginIdDisplay,
+              expiresAt,
+              heading: 'Password Reset Approved',
+              subject: '[VVCE SmartCampus] Password Reset Approved',
+              intro: `Your password reset request #${existing.id} was approved. Sign in within ${ONE_TIME_PASSWORD_TTL_HOURS} hours using the institutional initial password and set your personal password.`,
+            })
+          : await deliverOneTimePasswordEmail({
+              to: targetRow.email,
+              recipientName: targetRow.fullName,
+              loginId: loginIdDisplay,
+              temporaryPassword: otp,
+              expiresAt,
+              heading: 'Password Reset Approved',
+              subject: '[VVCE SmartCampus] Your One-Time Temporary Password',
+              intro: `Your password reset request #${existing.id} was approved. Use this one-time password within ${ONE_TIME_PASSWORD_TTL_HOURS} hours to sign in and set your personal password.`,
+            });
+        generatedTempPassword =
+          !passSpec.usedDefaultPassword && delivery.deliveryStatus === 'SHOW_ONCE' ? otp : null;
 
         history.push({
-          action: 'One-Time Password Issued',
+          action: passSpec.usedDefaultPassword ? 'Default Reset Issued' : 'One-Time Password Issued',
           status: 'RESOLVED',
           actorName: actor.fullName,
           actorRole: actor.role,
-          remarks: delivery.emailed
+          remarks: passSpec.usedDefaultPassword
+            ? 'Institutional initial password policy applied (expires in 72 hours); user must choose a new password at next sign-in.'
+            : delivery.emailed
             ? `72-hour one-time password emailed to ${targetRow.email}; user must set a new password at next sign-in.`
             : '72-hour one-time password generated (SMTP unavailable — shown once to administrator); user must set a new password at next sign-in.',
           timestamp: new Date().toISOString(),
@@ -4825,7 +4901,7 @@ router.patch('/change-requests/:id', requireAuth, async (req: AuthRequest, res: 
           action: 'APPROVE_PASSWORD_RESET_REQUEST',
           entityType: 'user',
           entityId: targetRow.id,
-          summary: `Approved password reset request #${existing.id} for ${targetRow.fullName} (${loginIdDisplay}) and issued a 72-hour one-time password (delivery: ${delivery.deliveryStatus}).`,
+          summary: `Approved password reset request #${existing.id} for ${targetRow.fullName} (${loginIdDisplay}) with 72-hour expiry (mode: ${passSpec.passwordMode}, delivery: ${delivery.deliveryStatus}).`,
         });
       }
     }
@@ -5182,6 +5258,7 @@ const ALL_USER_ROLES: UserRole[] = [
 
 const VALID_ACCOUNT_STATUSES: AccountStatus[] = [
   'ACTIVE',
+  'PENDING_APPROVAL',
   'DISABLED',
   'TRANSFERRED_OUT',
   'PASSED_OUT',
@@ -5265,6 +5342,17 @@ router.get('/users', requireAuth, requireRoles(...ADMIN_ROLES), async (req: Auth
           disabledEffectiveDate: safe.disabledEffectiveDate,
           lastLoginAt: safe.lastLoginAt,
           isDemo: safe.isDemo,
+          googleLinked: Boolean(safe.uid),
+          joiningYear: (() => {
+            const rawPrefs = row.preferences as Record<string, unknown> | null;
+            const direct = rawPrefs?.joiningYear;
+            if (typeof direct === 'number' && Number.isFinite(direct)) return direct;
+            const pending = rawPrefs?.pendingOnboarding as Record<string, unknown> | null;
+            const fromPending = pending?.joiningYear;
+            return typeof fromPending === 'number' && Number.isFinite(fromPending) ? fromPending : null;
+          })(),
+          pendingOnboarding:
+            ((row.preferences as Record<string, unknown> | null)?.pendingOnboarding as Record<string, unknown> | null) || null,
           createdAt: row.createdAt,
         };
       })
@@ -5272,6 +5360,241 @@ router.get('/users', requireAuth, requireRoles(...ADMIN_ROLES), async (req: Auth
   } catch (err) {
     console.error('Load users error:', err);
     res.status(500).json({ error: 'Unable to load users.' });
+  }
+});
+
+// Read-only duplicate report (case-insensitive email, normalized PRN, normalized Employee ID). Never merges or deletes.
+router.get('/users/duplicates', requireAuth, requireRoles(...ADMIN_ROLES), async (_req: AuthRequest, res: Response) => {
+  try {
+    const report = await findDuplicateIdentifiers();
+    res.json(report);
+  } catch (err) {
+    console.error('Duplicate identifier report error:', err);
+    res.status(500).json({ error: 'Unable to generate duplicate report.' });
+  }
+});
+
+// Approve a pending Google Sign-In account and assign official PRN/ID, department, section, semester, and role
+router.post('/users/:id/approve', requireAuth, requireRoles(...ADMIN_ROLES), async (req: AuthRequest, res: Response) => {
+  try {
+    const actor = req.authUser!;
+    const id = Number(req.params.id);
+    const {
+      fullName,
+      role,
+      prn,
+      employeeId,
+      departmentId,
+      semester,
+      sectionId,
+      labBatch,
+      academicYear,
+      issuePassword,
+    } = req.body || {};
+
+    const [existing] = await db.select().from(users).where(eq(users.id, id)).limit(1);
+    if (!existing) return res.status(404).json({ error: 'User account not found.' });
+    if (existing.accountStatus !== 'PENDING_APPROVAL') {
+      return res.status(400).json({ error: 'Only pending-approval accounts can be approved here.' });
+    }
+
+    const rawRequestedRole = typeof role === 'string' && role.trim() ? role.trim().toUpperCase() : '';
+    if (existing.role === 'UNASSIGNED' && !rawRequestedRole) {
+      return res.status(400).json({ error: 'Please select a verified role before approving this account.' });
+    }
+    const targetRole = (rawRequestedRole || (existing.role === 'UNASSIGNED' ? '' : existing.role) || 'STUDENT').toUpperCase() as UserRole;
+    if (!ALL_USER_ROLES.includes(targetRole)) {
+      return res.status(400).json({ error: 'Invalid role selected.' });
+    }
+    if (ADMIN_ROLES.includes(targetRole) && actor.role !== 'SUPER_ADMIN') {
+      return res.status(403).json({
+        error: 'Only the Super Admin (Principal, VVCE) can approve accounts with an administrator role.',
+      });
+    }
+
+    const isStudentRole = targetRole === 'STUDENT' || targetRole === 'CR';
+    const rawPrnInput = typeof prn === 'string' && prn.trim() ? prn : existing.prn;
+    const cleanPrn = isStudentRole && rawPrnInput ? formatPrnForStorage(rawPrnInput) : null;
+    const cleanPrnKey = cleanPrn ? normalizeIdentifierKey(cleanPrn) : null;
+    const cleanEmpId = typeof employeeId === 'string' && employeeId.trim() ? normalizeIdentifierKey(employeeId) : null;
+    if (isStudentRole && !cleanPrn) {
+      return res.status(400).json({ error: 'Official PRN / USN is required before approving a student account.' });
+    }
+    if (!isStudentRole && !ADMIN_ROLES.includes(targetRole) && !cleanEmpId) {
+      return res.status(400).json({ error: 'Employee ID is required before approving a faculty/staff account.' });
+    }
+
+    const conflictConds = [];
+    if (cleanPrnKey) conflictConds.push(sql`UPPER(REPLACE(COALESCE(${users.prn}, ''), ' ', '')) = ${cleanPrnKey}`);
+    if (cleanEmpId) conflictConds.push(sql`UPPER(REPLACE(COALESCE(${users.employeeId}, ''), ' ', '')) = ${cleanEmpId}`);
+    if (conflictConds.length > 0) {
+      const conflicts = await db
+        .select({ id: users.id, prn: users.prn, employeeId: users.employeeId })
+        .from(users)
+        .where(and(or(...conflictConds), sql`${users.id} <> ${id}`))
+        .limit(1);
+      if (conflicts[0]) {
+        return res.status(409).json({
+          error: cleanPrn && conflicts[0].prn
+            ? 'Another account already uses this PRN / USN. Review duplicates before approving.'
+            : 'Another account already uses this Employee ID. Review duplicates before approving.',
+        });
+      }
+    }
+
+    const isTopAdmin = TOP_ADMIN_ROLES.includes(actor.role);
+    const resolvedDeptId =
+      !isTopAdmin && actor.departmentId
+        ? actor.departmentId
+        : departmentId
+        ? Number(departmentId)
+        : existing.departmentId ?? null;
+
+    const existingPrefs = ((existing.preferences as Record<string, unknown>) || {});
+    const prevPending = (existingPrefs.pendingOnboarding as Record<string, unknown>) || {};
+    const nextPrefs = {
+      ...existingPrefs,
+      adminEdited: true,
+      pendingOnboarding: {
+        ...prevPending,
+        needsAdminReview: false,
+        adminEdited: true,
+        verified: true,
+        approved: true,
+        approvedAt: new Date().toISOString(),
+        approvedBy: actor.id,
+      },
+    };
+
+    const updateSet: Record<string, unknown> = {
+      fullName: typeof fullName === 'string' && fullName.trim().length >= 2 ? fullName.trim() : existing.fullName,
+      role: targetRole,
+      prn: isStudentRole ? cleanPrn : null,
+      employeeId: !isStudentRole ? cleanEmpId : null,
+      departmentId: resolvedDeptId,
+      semester: isStudentRole && semester ? Number(semester) : existing.semester,
+      sectionId: isStudentRole && sectionId ? Number(sectionId) : existing.sectionId,
+      labBatch: isStudentRole && labBatch ? String(labBatch).trim() : existing.labBatch,
+      academicYear: typeof academicYear === 'string' && academicYear.trim() ? academicYear.trim() : existing.academicYear || '2026-27',
+      accountStatus: 'ACTIVE',
+      active: true,
+      disabledReason: null,
+      disabledEffectiveDate: null,
+      preferences: nextPrefs,
+    };
+
+    let deliveryStatus: string | undefined;
+    let tempPasswordExpiresAt: string | undefined;
+    let temporaryPassword: string | undefined;
+    let usedDefaultPassword = false;
+
+    if (issuePassword === true && !existing.passwordHash) {
+      const passSpec = resolveInitialAccountPassword({ role: targetRole });
+      updateSet.passwordHash = hashPassword(passSpec.password);
+      updateSet.tempPasswordExpiresAt = passSpec.expiresAt;
+      updateSet.mustResetPassword = true;
+      tempPasswordExpiresAt = passSpec.expiresAt.toISOString();
+      usedDefaultPassword = passSpec.usedDefaultPassword;
+
+      const loginIdDisplay = (isStudentRole ? cleanPrn : cleanEmpId) || existing.email;
+      const delivery = passSpec.usedDefaultPassword
+        ? await deliverDefaultPasswordNoticeEmail({
+            to: existing.email,
+            recipientName: String(updateSet.fullName),
+            loginId: loginIdDisplay,
+            expiresAt: passSpec.expiresAt,
+            heading: 'Your VVCE SmartCampus Account Is Approved',
+            subject: '[VVCE SmartCampus] Account Approved',
+            intro: `Your pending ${targetRole.replace(/_/g, ' ')} account has been approved by ${actor.fullName}. Sign in with Google or use the institutional initial password within ${ONE_TIME_PASSWORD_TTL_HOURS} hours.`,
+          })
+        : await deliverOneTimePasswordEmail({
+            to: existing.email,
+            recipientName: String(updateSet.fullName),
+            loginId: loginIdDisplay,
+            temporaryPassword: passSpec.password,
+            expiresAt: passSpec.expiresAt,
+            heading: 'Your VVCE SmartCampus Account Is Approved',
+            subject: '[VVCE SmartCampus] Account Approved — One-Time Password',
+            intro: `Your pending ${targetRole.replace(/_/g, ' ')} account has been approved by ${actor.fullName}. Sign in with Google or use the one-time password below within ${ONE_TIME_PASSWORD_TTL_HOURS} hours.`,
+          });
+      deliveryStatus = passSpec.usedDefaultPassword ? 'DEFAULT_POLICY' : delivery.deliveryStatus;
+      if (!passSpec.usedDefaultPassword && delivery.deliveryStatus === 'SHOW_ONCE') {
+        temporaryPassword = passSpec.password;
+      }
+    }
+
+    const [updated] = await db.update(users).set(updateSet).where(eq(users.id, id)).returning();
+
+    await db.insert(notifications).values({
+      userId: updated.id,
+      category: 'OFFICIAL_NOTICE',
+      priority: 'NORMAL',
+      title: 'Account Approved',
+      message: `Your VVCE SmartCampus account has been approved as ${targetRole.replace(/_/g, ' ')} by ${actor.fullName}.`,
+      metadata: { actionView: 'dashboard' },
+      createdBy: actor.id,
+    });
+
+    await writeAudit({
+      actor,
+      action: 'APPROVE_PENDING_USER',
+      entityType: 'user',
+      entityId: updated.id,
+      summary: `Approved pending account ${updated.email} as ${targetRole} (${isStudentRole ? cleanPrn : cleanEmpId}). Preserved Google link: ${Boolean(updated.uid)}.`,
+    });
+
+    res.json({
+      approved: true,
+      user: toAuthenticatedUser(updated),
+      usedDefaultPassword,
+      ...(deliveryStatus ? { deliveryStatus } : {}),
+      ...(tempPasswordExpiresAt ? { tempPasswordExpiresAt } : {}),
+      ...(temporaryPassword ? { temporaryPassword } : {}),
+    });
+  } catch (err) {
+    console.error('Approve pending user error:', err);
+    res.status(500).json({ error: 'Unable to approve pending account.' });
+  }
+});
+
+router.post('/users/:id/reject', requireAuth, requireRoles(...ADMIN_ROLES), async (req: AuthRequest, res: Response) => {
+  try {
+    const actor = req.authUser!;
+    const id = Number(req.params.id);
+    const reason = typeof req.body?.reason === 'string' && req.body.reason.trim()
+      ? req.body.reason.trim().slice(0, 300)
+      : 'Pending registration rejected by administrator.';
+
+    const [existing] = await db.select().from(users).where(eq(users.id, id)).limit(1);
+    if (!existing) return res.status(404).json({ error: 'User account not found.' });
+    if (existing.accountStatus !== 'PENDING_APPROVAL') {
+      return res.status(400).json({ error: 'Only pending-approval accounts can be rejected here.' });
+    }
+
+    const [updated] = await db
+      .update(users)
+      .set({
+        active: false,
+        accountStatus: 'DISABLED',
+        disabledReason: reason,
+        disabledEffectiveDate: new Date().toISOString().slice(0, 10),
+        tokenVersion: (existing.tokenVersion || 1) + 1,
+      })
+      .where(eq(users.id, id))
+      .returning();
+
+    await writeAudit({
+      actor,
+      action: 'REJECT_PENDING_USER',
+      entityType: 'user',
+      entityId: updated.id,
+      summary: `Rejected pending account ${updated.email} — ${reason}`,
+    });
+
+    res.json({ rejected: true, user: toAuthenticatedUser(updated) });
+  } catch (err) {
+    console.error('Reject pending user error:', err);
+    res.status(500).json({ error: 'Unable to reject pending account.' });
   }
 });
 
@@ -5305,7 +5628,7 @@ router.post('/users', requireAuth, requireRoles(...ADMIN_ROLES), async (req: Aut
     const targetRole = String(role || 'STUDENT').toUpperCase() as UserRole;
     const isStudentRole = targetRole === 'STUDENT' || targetRole === 'CR';
     const isAdminTarget = ADMIN_ROLES.includes(targetRole);
-    const cleanPrn = typeof prn === 'string' && prn.trim() ? prn.trim().replace(/\s+/g, '').toUpperCase() : null;
+    const cleanPrn = typeof prn === 'string' && prn.trim() ? formatPrnForStorage(prn) : null;
     const cleanEmpId =
       typeof employeeId === 'string' && employeeId.trim()
         ? employeeId.trim().replace(/\s+/g, '').toUpperCase()
@@ -5352,7 +5675,8 @@ router.post('/users', requireAuth, requireRoles(...ADMIN_ROLES), async (req: Aut
     const loginIdBase = (isStudentRole ? cleanPrn : cleanEmpId) || `usr${Date.now()}`;
     const cleanEmail = rawEmail || `${loginIdBase.toLowerCase().replace(/[^a-z0-9._-]/g, '')}@vvce.ac.in`;
 
-    // Security policy: EVERY new account gets a cryptographically random 72-hour one-time password.
+    // Security policy: DEFAULT_USER_PASSWORD applies ONLY to STUDENT, CR, and FACULTY when configured;
+    // all other roles (and whenever unset) receive a cryptographically random 72-hour one-time password.
     // Date of Birth (DOB) is strictly optional profile metadata and is NEVER used as a password.
     const suppliedPass = typeof password === 'string' ? password.trim() : '';
     if (isAdminTarget && suppliedPass) {
@@ -5361,11 +5685,13 @@ router.post('/users', requireAuth, requireRoles(...ADMIN_ROLES), async (req: Aut
         return res.status(400).json({ error: strengthErr });
       }
     }
-    const initialPassword =
-      isAdminTarget && suppliedPass ? suppliedPass : generateSecureTempPassword(14);
-    const passwordMode: 'CUSTOM' | 'GENERATED' =
-      isAdminTarget && suppliedPass ? 'CUSTOM' : 'GENERATED';
-    const tempPasswordExpiresAt = issueOneTimePasswordExpiry();
+    const passSpec = resolveInitialAccountPassword({
+      role: targetRole,
+      suppliedAdminPassword: isAdminTarget && suppliedPass ? suppliedPass : null,
+    });
+    const initialPassword = passSpec.password;
+    const passwordMode = passSpec.passwordMode;
+    const tempPasswordExpiresAt = passSpec.expiresAt;
 
     const prefs: Record<string, unknown> = {};
     if (typeof phone === 'string' && phone.trim()) {
@@ -5377,8 +5703,8 @@ router.post('/users', requireAuth, requireRoles(...ADMIN_ROLES), async (req: Aut
 
     // Check duplicate email, PRN, or Employee ID
     const dupConditions = [sql`LOWER(${users.email}) = ${cleanEmail}`];
-    if (cleanPrn) dupConditions.push(sql`UPPER(COALESCE(${users.prn}, '')) = ${cleanPrn}`);
-    if (cleanEmpId) dupConditions.push(sql`UPPER(COALESCE(${users.employeeId}, '')) = ${cleanEmpId}`);
+    if (cleanPrn) dupConditions.push(sql`UPPER(REPLACE(COALESCE(${users.prn}, ''), ' ', '')) = ${normalizeIdentifierKey(cleanPrn)}`);
+    if (cleanEmpId) dupConditions.push(sql`UPPER(REPLACE(COALESCE(${users.employeeId}, ''), ' ', '')) = ${cleanEmpId}`);
 
     const dupUser = await db
       .select({ id: users.id, email: users.email, prn: users.prn, employeeId: users.employeeId })
@@ -5506,7 +5832,17 @@ router.post('/users', requireAuth, requireRoles(...ADMIN_ROLES), async (req: Aut
 
     const loginIdDisplay = created.prn || created.employeeId || created.email;
     const delivery =
-      passwordMode === 'GENERATED'
+      passwordMode === 'DEFAULT'
+        ? await deliverDefaultPasswordNoticeEmail({
+            to: created.email,
+            recipientName: created.fullName,
+            loginId: loginIdDisplay,
+            expiresAt: tempPasswordExpiresAt,
+            heading: 'Your VVCE SmartCampus Account Is Ready',
+            subject: '[VVCE SmartCampus] Account Created',
+            intro: `Your ${targetRole.replace(/_/g, ' ')} account has been created by ${actor.fullName}. Sign in within ${ONE_TIME_PASSWORD_TTL_HOURS} hours using the institutional initial password and set your personal password.`,
+          })
+        : passwordMode === 'GENERATED'
         ? await deliverOneTimePasswordEmail({
             to: created.email,
             recipientName: created.fullName,
@@ -5519,12 +5855,14 @@ router.post('/users', requireAuth, requireRoles(...ADMIN_ROLES), async (req: Aut
           })
         : { deliveryStatus: 'SHOW_ONCE' as const, emailed: false };
 
+    const reportedDelivery = passwordMode === 'DEFAULT' ? 'DEFAULT_POLICY' : delivery.deliveryStatus;
+
     await writeAudit({
       actor,
       action: isAdminTarget ? 'ADMIN_CREATED' : 'CREATE_USER_ACCOUNT',
       entityType: 'user',
       entityId: created.id,
-      summary: `Created ${targetRole} account for ${created.fullName} (${created.email}, Login ID: ${loginIdDisplay}) with 72-hour one-time password (delivery: ${delivery.deliveryStatus}).`,
+      summary: `Created ${targetRole} account for ${created.fullName} (${created.email}, Login ID: ${loginIdDisplay}) with 72-hour initial expiry (mode: ${passwordMode}, delivery: ${reportedDelivery}).`,
     });
 
     const safe = toAuthenticatedUser(created);
@@ -5537,7 +5875,8 @@ router.post('/users', requireAuth, requireRoles(...ADMIN_ROLES), async (req: Aut
       active: created.active,
       createdAt: created.createdAt,
       passwordMode,
-      deliveryStatus: delivery.deliveryStatus,
+      usedDefaultPassword: passSpec.usedDefaultPassword,
+      deliveryStatus: reportedDelivery,
       tempPasswordExpiresAt: tempPasswordExpiresAt.toISOString(),
       roomAllocation,
       ...(shouldShowOnce ? { temporaryPassword: initialPassword, oneTimeTempPassword: initialPassword } : {}),
@@ -5598,9 +5937,14 @@ router.patch('/users/:id', requireAuth, requireRoles(...ADMIN_ROLES), async (req
       }
     }
     if (b.prn !== undefined) {
-      const cleanPrn = typeof b.prn === 'string' && b.prn.trim() ? b.prn.trim().replace(/\s+/g, '').toUpperCase() : null;
-      if (cleanPrn && cleanPrn !== existing.prn) {
-        const dup = await db.select({ id: users.id }).from(users).where(eq(users.prn, cleanPrn)).limit(1);
+      const cleanPrn = typeof b.prn === 'string' && b.prn.trim() ? formatPrnForStorage(b.prn) : null;
+      const cleanPrnKey = cleanPrn ? normalizeIdentifierKey(cleanPrn) : null;
+      if (cleanPrnKey && cleanPrnKey !== normalizeIdentifierKey(existing.prn)) {
+        const dup = await db
+          .select({ id: users.id })
+          .from(users)
+          .where(sql`UPPER(REPLACE(COALESCE(${users.prn}, ''), ' ', '')) = ${cleanPrnKey}`)
+          .limit(1);
         if (dup[0] && dup[0].id !== id) {
           return res.status(409).json({ error: 'Another account already uses this PRN.' });
         }
@@ -5695,6 +6039,25 @@ router.patch('/users/:id', requireAuth, requireRoles(...ADMIN_ROLES), async (req
     if (b.designation !== undefined) {
       nextPrefs.designation =
         typeof b.designation === 'string' && b.designation.trim() ? b.designation.trim().slice(0, 80) : null;
+      updates.preferences = nextPrefs;
+    }
+
+    // Mark admin-corrected records so subsequent Google Sign-Ins never overwrite admin corrections
+    if (
+      updates.fullName !== undefined ||
+      updates.prn !== undefined ||
+      updates.employeeId !== undefined ||
+      updates.role !== undefined ||
+      updates.departmentId !== undefined ||
+      updates.academicYear !== undefined
+    ) {
+      nextPrefs.adminEdited = true;
+      if (nextPrefs.pendingOnboarding && typeof nextPrefs.pendingOnboarding === 'object') {
+        nextPrefs.pendingOnboarding = {
+          ...(nextPrefs.pendingOnboarding as Record<string, unknown>),
+          adminEdited: true,
+        };
+      }
       updates.preferences = nextPrefs;
     }
 
@@ -5852,17 +6215,18 @@ router.post('/users/:id/reset-password', requireAuth, requireRoles(...ADMIN_ROLE
     }
 
     const cleanPass = typeof newPassword === 'string' ? newPassword.trim() : '';
-    let finalTempPassword: string;
     if (cleanPass) {
       const strengthErr = validateStrongPassword(cleanPass);
       if (strengthErr) {
         return res.status(400).json({ error: strengthErr });
       }
-      finalTempPassword = cleanPass;
-    } else {
-      finalTempPassword = generateSecureTempPassword(14);
     }
-    const expiresAt = issueOneTimePasswordExpiry();
+    const passSpec = resolveInitialAccountPassword({
+      role: existing.role,
+      suppliedAdminPassword: cleanPass || null,
+    });
+    const finalTempPassword = passSpec.password;
+    const expiresAt = passSpec.expiresAt;
 
     await db
       .update(users)
@@ -5877,16 +6241,26 @@ router.post('/users/:id/reset-password', requireAuth, requireRoles(...ADMIN_ROLE
       .where(eq(users.id, id));
 
     const loginIdDisplay = existing.prn || existing.employeeId || existing.email;
-    const delivery = await deliverOneTimePasswordEmail({
-      to: existing.email,
-      recipientName: existing.fullName,
-      loginId: loginIdDisplay,
-      temporaryPassword: finalTempPassword,
-      expiresAt,
-      heading: 'One-Time Password Reset',
-      subject: '[VVCE SmartCampus] Password Reset — One-Time Password',
-      intro: `Your password was reset by VVCE Administration. Use the one-time password below within ${ONE_TIME_PASSWORD_TTL_HOURS} hours to sign in and choose a new personal password.`,
-    });
+    const delivery = passSpec.usedDefaultPassword
+      ? await deliverDefaultPasswordNoticeEmail({
+          to: existing.email,
+          recipientName: existing.fullName,
+          loginId: loginIdDisplay,
+          expiresAt,
+          heading: 'Account Password Reset',
+          subject: '[VVCE SmartCampus] Password Reset',
+          intro: `Your password was reset by VVCE Administration. Sign in within ${ONE_TIME_PASSWORD_TTL_HOURS} hours using the institutional initial password and set a new personal password.`,
+        })
+      : await deliverOneTimePasswordEmail({
+          to: existing.email,
+          recipientName: existing.fullName,
+          loginId: loginIdDisplay,
+          temporaryPassword: finalTempPassword,
+          expiresAt,
+          heading: 'One-Time Password Reset',
+          subject: '[VVCE SmartCampus] Password Reset — One-Time Password',
+          intro: `Your password was reset by VVCE Administration. Use the one-time password below within ${ONE_TIME_PASSWORD_TTL_HOURS} hours to sign in and choose a new personal password.`,
+        });
 
     await db.insert(notifications).values({
       userId: id,
@@ -5898,20 +6272,23 @@ router.post('/users/:id/reset-password', requireAuth, requireRoles(...ADMIN_ROLE
       createdBy: actor.id,
     });
 
-    // NEVER log finalTempPassword in audit logs
+    const reportedDelivery = passSpec.usedDefaultPassword ? 'DEFAULT_POLICY' : delivery.deliveryStatus;
+
+    // NEVER log finalTempPassword or DEFAULT_USER_PASSWORD in audit logs
     await writeAudit({
       actor,
       action: targetIsAdmin ? 'ADMIN_PASSWORD_RESET' : 'RESET_USER_PASSWORD',
       entityType: 'user',
       entityId: id,
-      summary: `Reset password for ${existing.email} (${existing.role}) with 72-hour one-time expiry (delivery: ${delivery.deliveryStatus}).`,
+      summary: `Reset password for ${existing.email} (${existing.role}) with 72-hour expiry (mode: ${passSpec.passwordMode}, delivery: ${reportedDelivery}).`,
     });
 
-    const shouldShowOnce = !cleanPass && delivery.deliveryStatus === 'SHOW_ONCE';
+    const shouldShowOnce = !cleanPass && !passSpec.usedDefaultPassword && delivery.deliveryStatus === 'SHOW_ONCE';
     res.json({
       updated: true,
       mustResetPassword: true,
-      deliveryStatus: delivery.deliveryStatus,
+      usedDefaultPassword: passSpec.usedDefaultPassword,
+      deliveryStatus: reportedDelivery,
       tempPasswordExpiresAt: expiresAt.toISOString(),
       ...(shouldShowOnce ? { temporaryPassword: finalTempPassword } : {}),
     });
@@ -6120,7 +6497,7 @@ router.post('/users/bulk-disable-prn', requireAuth, requireRoles(...ADMIN_ROLES)
   }
 });
 
-// Shared row validator for Students, Faculty & Non-faculty bulk onboarding
+// Shared row validator for Students, Faculty & Non-faculty bulk onboarding (supports email-matched updates & overwrite preview)
 async function validateOnboardingRows(params: {
   accountType: string;
   headers?: string[];
@@ -6132,15 +6509,18 @@ async function validateOnboardingRows(params: {
   const [allDepts, allSections, existingUsers] = await Promise.all([
     db.select().from(departments),
     db.select().from(sections),
-    db.select({ email: users.email, prn: users.prn, employeeId: users.employeeId }).from(users),
+    db.select().from(users),
   ]);
 
   const deptByCode = new Map(allDepts.map((d) => [d.code.toUpperCase(), d]));
-  const existingEmails = new Set(existingUsers.map((u) => u.email.toLowerCase()));
-  const existingIds = new Set<string>();
+  const deptById = new Map(allDepts.map((d) => [d.id, d]));
+  const sectionById = new Map(allSections.map((s) => [s.id, s]));
+  const existingByEmail = new Map<string, typeof existingUsers[number]>();
+  const existingByIdKey = new Map<string, typeof existingUsers[number]>();
   for (const u of existingUsers) {
-    if (u.prn) existingIds.add(u.prn.replace(/\s+/g, '').toUpperCase());
-    if (u.employeeId) existingIds.add(u.employeeId.replace(/\s+/g, '').toUpperCase());
+    existingByEmail.set(normalizeEmailKey(u.email), u);
+    if (u.prn) existingByIdKey.set(normalizeIdentifierKey(u.prn), u);
+    if (u.employeeId) existingByIdKey.set(normalizeIdentifierKey(u.employeeId), u);
   }
 
   const warnings: string[] = [];
@@ -6164,8 +6544,14 @@ async function validateOnboardingRows(params: {
   const seenIdsInFile = new Set<string>();
   const seenEmailsInFile = new Set<string>();
 
+  type OverwriteDiff = { field: string; existingValue: string; incomingValue: string };
   const validRows: Array<{
     rowNum: number;
+    action: 'CREATE' | 'UPDATE_PENDING' | 'UPDATE_EXISTING';
+    matchedUserId: number | null;
+    matchedAccountStatus: string | null;
+    overwriteFields: OverwriteDiff[];
+    fillEmptyFields: string[];
     targetRole: UserRole;
     fullName: string;
     loginId: string;
@@ -6182,6 +6568,7 @@ async function validateOnboardingRows(params: {
     designation: string | null;
     labBatch: string | null;
     academicYear: string;
+    joiningYear: number | null;
     maxWeeklyHours: number;
   }> = [];
 
@@ -6210,28 +6597,63 @@ async function validateOnboardingRows(params: {
     const isStudent = targetRole === 'STUDENT' || targetRole === 'CR';
 
     const fullName = String(r.fullName || r.name || r['Name'] || '').trim();
-    const rawLoginId = String(
-      isStudent
-        ? r.prn || r.PRN || r['PRN/USN'] || r.usn || r.USN || ''
-        : r.employeeId || r['Employee ID'] || r.facultyCode || r.facultyId || r.prn || r.ID || ''
-    )
-      .trim()
-      .replace(/\s+/g, '')
-      .toUpperCase();
-
+    const rawEmail = normalizeEmailKey(String(r.email || r['Official Email'] || r['Official Email (optional)'] || ''));
     const rawDob = r.dob || r.DOB || r['Date of Birth'] || '';
     const dobCheck = normalizeDobString(rawDob);
     const fatherName = String(r.fatherName || r["Father's Name"] || r['Fathers Name'] || '').trim() || null;
     const deptCode = String(r.department || r.departmentCode || r['Department'] || '').trim().toUpperCase();
-    const rawEmail = String(r.email || r['Official Email'] || r['Official Email (optional)'] || '').trim().toLowerCase();
     const phone = String(r.phone || r['Phone'] || '').trim().slice(0, 20) || null;
 
+    if (rawEmail && !isAllowedCollegeEmail(rawEmail)) {
+      rowErrors.push({
+        row: rowNum,
+        loginId: String(r.prn || r.PRN || r['PRN/USN'] || r.employeeId || '—').trim() || '—',
+        name: fullName || '—',
+        reason: `Invalid email domain "${rawEmail}". Only @vvce.ac.in college emails are allowed.`,
+        category: 'INVALID',
+      });
+      continue;
+    }
+
+    // Parse student email strictly (<2-digit year>vvce<branch><4 digits>@vvce.ac.in)
+    const parsedStudentEmail = isStudent && rawEmail ? parseStudentInstitutionalEmail(rawEmail) : null;
+    const suppliedLoginId = String(
+      isStudent
+        ? r.prn || r.PRN || r['PRN/USN'] || r.usn || r.USN || ''
+        : r.employeeId || r['Employee ID'] || r.facultyCode || r.facultyId || r.prn || r.ID || ''
+    ).trim();
+
+    // Fill PRN from verified student email ONLY when PRN is blank in the import row
+    const rawLoginId = isStudent
+      ? formatPrnForStorage(suppliedLoginId || (parsedStudentEmail?.matched ? parsedStudentEmail.prn : ''))
+      : normalizeIdentifierKey(suppliedLoginId);
+    const loginIdKey = normalizeIdentifierKey(rawLoginId);
+
+    if (
+      isStudent &&
+      parsedStudentEmail?.status === 'UNKNOWN_BRANCH' &&
+      !deptCode
+    ) {
+      rowErrors.push({
+        row: rowNum,
+        loginId: rawLoginId || rawEmail,
+        name: fullName || '—',
+        reason: `Unknown branch code "${parsedStudentEmail.branchCode}" in email "${rawEmail}" — requires admin review. Do not guess.`,
+        category: 'INVALID',
+      });
+      continue;
+    }
+
     if (!fullName || !rawLoginId) {
+      const formatNote =
+        isStudent && !rawLoginId && parsedStudentEmail?.status === 'NON_STUDENT_FORMAT'
+          ? ' Email does not match student format (<yy>vvce<branch><4 digits>@vvce.ac.in); requires admin review.'
+          : '';
       rowErrors.push({
         row: rowNum,
         loginId: rawLoginId || '—',
         name: fullName || '—',
-        reason: `Missing required ${!fullName ? 'Name' : ''}${!fullName && !rawLoginId ? ' & ' : ''}${!rawLoginId ? (isStudent ? 'PRN/USN' : 'Employee ID') : ''}.`,
+        reason: `Missing required ${!fullName ? 'Name' : ''}${!fullName && !rawLoginId ? ' & ' : ''}${!rawLoginId ? (isStudent ? 'PRN/USN' : 'Employee ID') : ''}.${formatNote}`,
         category: 'MISSING',
       });
       continue;
@@ -6248,38 +6670,32 @@ async function validateOnboardingRows(params: {
       continue;
     }
 
-    if (rawEmail && !isAllowedCollegeEmail(rawEmail)) {
-      rowErrors.push({
-        row: rowNum,
-        loginId: rawLoginId,
-        name: fullName,
-        reason: `Invalid email domain "${rawEmail}". Only @vvce.ac.in college emails are allowed.`,
-        category: 'INVALID',
-      });
-      continue;
-    }
-
     // Auto-set blank official email to <prn/employeeId>@vvce.ac.in (lowercase)
     const emailToUse = rawEmail || `${rawLoginId.toLowerCase().replace(/[^a-z0-9._-]/g, '')}@vvce.ac.in`;
 
-    if (existingIds.has(rawLoginId) || seenIdsInFile.has(rawLoginId) || existingEmails.has(emailToUse) || seenEmailsInFile.has(emailToUse)) {
+    if (seenIdsInFile.has(loginIdKey) || seenEmailsInFile.has(emailToUse)) {
       rowErrors.push({
         row: rowNum,
         loginId: rawLoginId,
         name: fullName,
-        reason: `Duplicate ${isStudent ? 'PRN/USN' : 'Employee ID'} or email already exists.`,
+        reason: `Duplicate ${isStudent ? 'PRN/USN' : 'Employee ID'} or email appears multiple times in this upload.`,
         category: 'DUPLICATE',
       });
       continue;
     }
 
-    const matchedDept = deptCode ? deptByCode.get(deptCode) : undefined;
-    if (deptCode && !matchedDept) {
+    const derivedDeptCode =
+      !deptCode && parsedStudentEmail?.matched && parsedStudentEmail.departmentCode
+        ? parsedStudentEmail.departmentCode.toUpperCase()
+        : '';
+    const effectiveDeptCode = deptCode || derivedDeptCode;
+    const matchedDept = effectiveDeptCode ? deptByCode.get(effectiveDeptCode) : undefined;
+    if (effectiveDeptCode && !matchedDept) {
       rowErrors.push({
         row: rowNum,
         loginId: rawLoginId,
         name: fullName,
-        reason: `Unknown department code "${deptCode}".`,
+        reason: `Unknown department code "${effectiveDeptCode}".`,
         category: 'INVALID',
       });
       continue;
@@ -6325,10 +6741,91 @@ async function validateOnboardingRows(params: {
       }
     }
 
-    seenIdsInFile.add(rawLoginId);
+    // Match existing account by email OR normalized PRN/Employee ID (case-insensitive); never create duplicates
+    const emailMatch = existingByEmail.get(emailToUse) || null;
+    const idMatch = existingByIdKey.get(loginIdKey) || null;
+
+    if (emailMatch && idMatch && idMatch.id !== emailMatch.id) {
+      rowErrors.push({
+        row: rowNum,
+        loginId: rawLoginId,
+        name: fullName,
+        reason: `Conflict: ${isStudent ? 'PRN/USN' : 'Employee ID'} "${rawLoginId}" is already assigned to another account (${idMatch.email}). Records are never merged automatically.`,
+        category: 'DUPLICATE',
+      });
+      continue;
+    }
+
+    const matchedExisting = emailMatch || idMatch;
+
+    if (matchedExisting && isPermanentAccount(matchedExisting)) {
+      rowErrors.push({
+        row: rowNum,
+        loginId: rawLoginId,
+        name: fullName,
+        reason: `Permanent leadership account (${matchedExisting.email}) cannot be modified via bulk import.`,
+        category: 'INVALID',
+      });
+      continue;
+    }
+
+    let action: 'CREATE' | 'UPDATE_PENDING' | 'UPDATE_EXISTING' = 'CREATE';
+    const overwriteFields: OverwriteDiff[] = [];
+    const fillEmptyFields: string[] = [];
+    const incomingDesignation =
+      String(r.designation || r['Designation'] || '').trim() ||
+      (targetRole === 'NON_FACULTY' ? 'Lab Assistant / Office Staff' : targetRole === 'FACULTY' ? 'Assistant Professor' : null);
+
+    const derivedJoiningYear = parsedStudentEmail?.matched ? parsedStudentEmail.joiningYear : null;
+    const incomingAcademicYear =
+      String(r.academicYear || '').trim() ||
+      (parsedStudentEmail?.matched && parsedStudentEmail.academicYear ? parsedStudentEmail.academicYear : '2026-27');
+
+    if (matchedExisting) {
+      action = matchedExisting.accountStatus === 'PENDING_APPROVAL' ? 'UPDATE_PENDING' : 'UPDATE_EXISTING';
+      const existingPrefs = ((matchedExisting.preferences as Record<string, unknown>) || {});
+      const compareField = (label: string, existingVal: unknown, incomingVal: unknown) => {
+        const ex = existingVal === null || existingVal === undefined ? '' : String(existingVal).trim();
+        const inc = incomingVal === null || incomingVal === undefined ? '' : String(incomingVal).trim();
+        if (!inc) return;
+        if (!ex) {
+          fillEmptyFields.push(label);
+        } else if (ex.toLowerCase() !== inc.toLowerCase()) {
+          overwriteFields.push({ field: label, existingValue: ex, incomingValue: inc });
+        }
+      };
+
+      compareField('Name', matchedExisting.fullName, fullName);
+      compareField(isStudent ? 'PRN/USN' : 'Employee ID', isStudent ? matchedExisting.prn : matchedExisting.employeeId, rawLoginId);
+      compareField('DOB', matchedExisting.dob, dobCheck.value);
+      compareField("Father's Name", matchedExisting.fatherName, fatherName);
+      compareField('Phone', existingPrefs.phone, phone);
+      compareField(
+        'Department',
+        matchedExisting.departmentId ? deptById.get(matchedExisting.departmentId)?.code || '' : '',
+        resolvedDept?.code || ''
+      );
+      if (isStudent) {
+        compareField('Semester', matchedExisting.semester, semNum);
+        compareField(
+          'Section',
+          matchedExisting.sectionId ? sectionById.get(matchedExisting.sectionId)?.name || '' : '',
+          matchedSec?.name || ''
+        );
+      } else {
+        compareField('Designation', existingPrefs.designation, incomingDesignation);
+      }
+    }
+
+    seenIdsInFile.add(loginIdKey);
     seenEmailsInFile.add(emailToUse);
     validRows.push({
       rowNum,
+      action,
+      matchedUserId: matchedExisting?.id ?? null,
+      matchedAccountStatus: matchedExisting?.accountStatus ?? null,
+      overwriteFields,
+      fillEmptyFields,
       targetRole,
       fullName,
       loginId: rawLoginId,
@@ -6342,11 +6839,10 @@ async function validateOnboardingRows(params: {
       sectionName: matchedSec?.name ?? null,
       phone,
       email: emailToUse,
-      designation:
-        String(r.designation || r['Designation'] || '').trim() ||
-        (targetRole === 'NON_FACULTY' ? 'Lab Assistant / Office Staff' : targetRole === 'FACULTY' ? 'Assistant Professor' : null),
+      designation: incomingDesignation,
       labBatch: isStudent ? String(r.labBatch || 'B1').trim() : null,
-      academicYear: String(r.academicYear || '2026-27').trim(),
+      academicYear: incomingAcademicYear,
+      joiningYear: derivedJoiningYear,
       maxWeeklyHours: Number(r.maxWeeklyHours || r.workload) || 16,
     });
   }
@@ -6369,9 +6865,18 @@ router.post('/users/validate-import', requireAuth, requireRoles(...ADMIN_ROLES),
     const duplicateCount = result.rowErrors.filter((e) => e.category === 'DUPLICATE').length;
     const missingFieldsCount = result.rowErrors.filter((e) => e.category === 'MISSING').length;
     const invalidCount = result.rowErrors.filter((e) => e.category === 'INVALID').length;
+    const createCount = result.validRows.filter((v) => v.action === 'CREATE').length;
+    const updatePendingCount = result.validRows.filter((v) => v.action === 'UPDATE_PENDING').length;
+    const updateExistingCount = result.validRows.filter((v) => v.action === 'UPDATE_EXISTING').length;
+    const overwriteCount = result.validRows.filter((v) => v.overwriteFields.length > 0).length;
+
     res.json({
       totalRows: rows.length,
       validCount: result.validRows.length,
+      createCount,
+      updatePendingCount,
+      updateExistingCount,
+      overwriteCount,
       errorCount: result.rowErrors.length,
       duplicateCount,
       invalidCount,
@@ -6386,6 +6891,19 @@ router.post('/users/validate-import', requireAuth, requireRoles(...ADMIN_ROLES),
         identifier: e.loginId,
         field: e.category,
       })),
+      matchedPreview: result.validRows
+        .filter((v) => v.action !== 'CREATE')
+        .slice(0, 30)
+        .map((v) => ({
+          row: v.rowNum,
+          email: v.email,
+          loginId: v.loginId,
+          fullName: v.fullName,
+          action: v.action,
+          accountStatus: v.matchedAccountStatus,
+          fillEmptyFields: v.fillEmptyFields,
+          overwriteFields: v.overwriteFields,
+        })),
       validPreview: result.validRows.slice(0, 20),
     });
   } catch (err) {
@@ -6397,7 +6915,7 @@ router.post('/users/validate-import', requireAuth, requireRoles(...ADMIN_ROLES),
 router.post('/users/import', requireAuth, requireRoles(...ADMIN_ROLES), async (req: AuthRequest, res: Response) => {
   try {
     const actor = req.authUser!;
-    const { accountType, fileName, headers, rows, importValidOnly } = req.body || {};
+    const { accountType, fileName, headers, rows, importValidOnly, confirmOverwrite, approvePending } = req.body || {};
     if (!Array.isArray(rows) || rows.length === 0) {
       return res.status(400).json({ error: 'No account rows supplied for import.' });
     }
@@ -6420,8 +6938,12 @@ router.post('/users/import', requireAuth, requireRoles(...ADMIN_ROLES), async (r
       });
     }
 
+    const allowOverwrite = confirmOverwrite === true;
     const allDepts = await db.select().from(departments);
     let importedCount = 0;
+    let updatedExistingCount = 0;
+    let linkedPendingCount = 0;
+    let skippedOverwriteCount = 0;
     const oneTimeCredentials: Array<{
       name: string;
       fullName: string;
@@ -6437,14 +6959,92 @@ router.post('/users/import', requireAuth, requireRoles(...ADMIN_ROLES), async (r
     const extraErrors: Array<{ row: number; loginId: string; name: string; reason: string; category: 'DUPLICATE' | 'MISSING' | 'INVALID' }> = [];
 
     for (const v of validation.validRows) {
-      // Security policy: generate a unique cryptographically random 72-hour one-time password for each account (NEVER DOB).
-      const oneTimePassword = generateSecureTempPassword(14);
-      const expiresAt = issueOneTimePasswordExpiry();
-      const prefs: Record<string, unknown> = {};
-      if (v.phone) prefs.phone = v.phone;
-      if (v.designation) prefs.designation = v.designation;
-
       try {
+        if (v.action !== 'CREATE' && v.matchedUserId) {
+          const [existing] = await db.select().from(users).where(eq(users.id, v.matchedUserId)).limit(1);
+          if (!existing) continue;
+
+          if (v.overwriteFields.length > 0 && !allowOverwrite) {
+            skippedOverwriteCount += 1;
+          }
+
+          const existingPrefs = ((existing.preferences as Record<string, unknown>) || {});
+          const nextPrefs: Record<string, unknown> = { ...existingPrefs };
+          const canOverwrite = allowOverwrite;
+          const updateSet: Record<string, unknown> = {};
+
+          const applyField = (col: string, existingVal: unknown, incomingVal: unknown) => {
+            if (incomingVal === null || incomingVal === undefined || String(incomingVal).trim() === '') return;
+            const hasExisting = existingVal !== null && existingVal !== undefined && String(existingVal).trim() !== '';
+            if (!hasExisting || canOverwrite) {
+              updateSet[col] = incomingVal;
+            }
+          };
+
+          // Always preserve Google uid, existing passwordHash, role (unless explicitly approved below), and email!
+          applyField('fullName', existing.fullName, v.fullName);
+          if (v.isStudent) {
+            applyField('prn', existing.prn, v.loginId);
+            applyField('semester', existing.semester, v.semester);
+            applyField('sectionId', existing.sectionId, v.sectionId);
+            applyField('labBatch', existing.labBatch, v.labBatch);
+          } else {
+            applyField('employeeId', existing.employeeId, v.loginId);
+          }
+          applyField('dob', existing.dob, v.dob);
+          applyField('fatherName', existing.fatherName, v.fatherName);
+          applyField('departmentId', existing.departmentId, v.departmentId);
+          applyField('academicYear', existing.academicYear, v.academicYear);
+
+          if (v.phone && (!existingPrefs.phone || canOverwrite)) nextPrefs.phone = v.phone;
+          if (v.designation && (!existingPrefs.designation || canOverwrite)) nextPrefs.designation = v.designation;
+          if (v.joiningYear != null && (existingPrefs.joiningYear == null || canOverwrite)) {
+            nextPrefs.joiningYear = v.joiningYear;
+          }
+          if (allowOverwrite && v.overwriteFields.length > 0) {
+            nextPrefs.adminEdited = true;
+          }
+
+          if (v.action === 'UPDATE_PENDING') {
+            const prevPending = (existingPrefs.pendingOnboarding as Record<string, unknown>) || {};
+            nextPrefs.pendingOnboarding = {
+              ...prevPending,
+              needsAdminReview: approvePending ? false : Boolean(prevPending.needsAdminReview),
+              verified: Boolean(approvePending),
+              ...(approvePending
+                ? { approved: true, adminEdited: true, approvedAt: new Date().toISOString(), approvedBy: actor.id }
+                : {}),
+            };
+            if (approvePending === true) {
+              if (existing.role === 'UNASSIGNED') {
+                updateSet.role = v.targetRole;
+              }
+              nextPrefs.adminEdited = true;
+              updateSet.accountStatus = 'ACTIVE';
+              updateSet.active = true;
+            }
+            linkedPendingCount += 1;
+          } else {
+            updatedExistingCount += 1;
+          }
+          updateSet.preferences = nextPrefs;
+
+          if (Object.keys(updateSet).length > 0) {
+            await db.update(users).set(updateSet).where(eq(users.id, existing.id));
+          }
+          importedCount += 1;
+          continue;
+        }
+
+        // CREATE new account using DEFAULT_USER_PASSWORD (Student/CR/Faculty only) or random 72h OTP
+        const passSpec = resolveInitialAccountPassword({ role: v.targetRole });
+        const oneTimePassword = passSpec.password;
+        const expiresAt = passSpec.expiresAt;
+        const prefs: Record<string, unknown> = {};
+        if (v.phone) prefs.phone = v.phone;
+        if (v.designation) prefs.designation = v.designation;
+        if (v.joiningYear != null) prefs.joiningYear = v.joiningYear;
+
         const [created] = await db
           .insert(users)
           .values({
@@ -6490,18 +7090,33 @@ router.post('/users/import', requireAuth, requireRoles(...ADMIN_ROLES), async (r
             .onConflictDoNothing();
         }
 
-        const delivery = await deliverOneTimePasswordEmail({
-          to: v.email,
-          recipientName: v.fullName,
-          loginId: v.loginId,
-          temporaryPassword: oneTimePassword,
-          expiresAt,
-          heading: 'Your VVCE SmartCampus Account Is Ready',
-          subject: '[VVCE SmartCampus] Account Created — One-Time Password',
-          intro: `Your ${v.targetRole.replace(/_/g, ' ')} account has been created. Use the one-time password below within ${ONE_TIME_PASSWORD_TTL_HOURS} hours to sign in and choose your personal password.`,
-        });
+        const delivery = passSpec.usedDefaultPassword
+          ? await deliverDefaultPasswordNoticeEmail({
+              to: v.email,
+              recipientName: v.fullName,
+              loginId: v.loginId,
+              expiresAt,
+              heading: 'Your VVCE SmartCampus Account Is Ready',
+              subject: '[VVCE SmartCampus] Account Created',
+              intro: `Your ${v.targetRole.replace(/_/g, ' ')} account has been created. Sign in within ${ONE_TIME_PASSWORD_TTL_HOURS} hours using the institutional initial password and set your personal password.`,
+            })
+          : await deliverOneTimePasswordEmail({
+              to: v.email,
+              recipientName: v.fullName,
+              loginId: v.loginId,
+              temporaryPassword: oneTimePassword,
+              expiresAt,
+              heading: 'Your VVCE SmartCampus Account Is Ready',
+              subject: '[VVCE SmartCampus] Account Created — One-Time Password',
+              intro: `Your ${v.targetRole.replace(/_/g, ' ')} account has been created. Use the one-time password below within ${ONE_TIME_PASSWORD_TTL_HOURS} hours to sign in and choose your personal password.`,
+            });
 
-        const showOnce = delivery.deliveryStatus === 'SHOW_ONCE';
+        const showOnce = !passSpec.usedDefaultPassword && delivery.deliveryStatus === 'SHOW_ONCE';
+        const displaySecret = passSpec.usedDefaultPassword
+          ? '(Institutional default password — expires in 72h)'
+          : showOnce
+          ? oneTimePassword
+          : '(Emailed to college address)';
         oneTimeCredentials.push({
           name: v.fullName,
           fullName: v.fullName,
@@ -6510,8 +7125,8 @@ router.post('/users/import', requireAuth, requireRoles(...ADMIN_ROLES), async (r
           email: v.email,
           department: v.departmentCode,
           semesterSection: v.isStudent && v.semester ? `Sem ${v.semester}${v.sectionName ? `-${v.sectionName}` : ''}` : '—',
-          temporaryPassword: showOnce ? oneTimePassword : '(Emailed to college address)',
-          tempPassword: showOnce ? oneTimePassword : '(Emailed to college address)',
+          temporaryPassword: displaySecret,
+          tempPassword: displaySecret,
         });
         importedCount += 1;
       } catch {
@@ -6519,7 +7134,7 @@ router.post('/users/import', requireAuth, requireRoles(...ADMIN_ROLES), async (r
           row: v.rowNum,
           loginId: v.loginId,
           name: v.fullName,
-          reason: 'Database constraint prevented inserting this record.',
+          reason: 'Database constraint prevented inserting or updating this record.',
           category: 'INVALID',
         });
       }
@@ -6531,6 +7146,12 @@ router.post('/users/import', requireAuth, requireRoles(...ADMIN_ROLES), async (r
     const invalidCount = allRowErrors.filter((e) => e.category === 'INVALID').length;
     const failedCount = allRowErrors.length;
     const errorStrings = allRowErrors.map((e) => `Row ${e.row} (${e.loginId}): ${e.reason}`);
+    const extraWarnings = [...validation.warnings];
+    if (skippedOverwriteCount > 0) {
+      extraWarnings.push(
+        `Preserved existing non-empty fields on ${skippedOverwriteCount} matched account(s) because overwrite confirmation was not enabled.`
+      );
+    }
 
     const [job] = await db
       .insert(importJobs)
@@ -6540,7 +7161,7 @@ router.post('/users/import', requireAuth, requireRoles(...ADMIN_ROLES), async (r
         totalRows: rows.length,
         importedRows: importedCount,
         skippedRows: failedCount,
-        warnings: validation.warnings,
+        warnings: extraWarnings,
         errors: errorStrings.slice(0, 100),
         status: importedCount === 0 && failedCount > 0 ? 'FAILED' : 'COMPLETED',
         importedBy: actor.id,
@@ -6552,21 +7173,24 @@ router.post('/users/import', requireAuth, requireRoles(...ADMIN_ROLES), async (r
       action: 'IMPORT_USER_ACCOUNTS',
       entityType: 'import_job',
       entityId: job.id,
-      summary: `Imported ${importedCount}/${rows.length} ${String(accountType || 'USER')} accounts (${duplicateCount} duplicates, ${invalidCount} invalid, ${missingFieldsCount} missing). Unique 72-hour one-time passwords generated and hashed with forced first-login change.`,
+      summary: `Imported/synced ${importedCount}/${rows.length} ${String(accountType || 'USER')} accounts (${linkedPendingCount} pending matched, ${updatedExistingCount} existing matched, overwriteConfirmed=${allowOverwrite}, ${duplicateCount} conflicts, ${invalidCount} invalid, ${missingFieldsCount} missing).`,
     });
 
     res.json({
       jobId: job.id,
       totalRows: rows.length,
       importedCount,
+      linkedPendingCount,
+      updatedExistingCount,
+      skippedOverwriteCount,
       failedCount,
       duplicateCount,
       invalidCount,
       missingFieldsCount,
       aadhaarSkipped: Boolean(validation.aadhaarSkippedNotice),
-      privacyNote: validation.aadhaarSkippedNotice || (validation.blockedColumns.length > 0 ? validation.warnings[0] || null : null),
+      privacyNote: validation.aadhaarSkippedNotice || (validation.blockedColumns.length > 0 ? extraWarnings[0] || null : null),
       aadhaarSkippedNotice: validation.aadhaarSkippedNotice,
-      warnings: validation.warnings,
+      warnings: extraWarnings,
       errors: errorStrings.slice(0, 100),
       rowErrors: allRowErrors.map((e) => ({ ...e, identifier: e.loginId, field: e.category })),
       oneTimeCredentials,
@@ -6855,8 +7479,10 @@ router.post('/import/commit', requireAuth, requireRoles(...ADMIN_ROLES), async (
             skippedRows += 1;
             continue;
           }
-          const oneTimePassword = generateSecureTempPassword(14);
-          const expiresAt = issueOneTimePasswordExpiry();
+          const targetRole = isNonFac ? 'NON_FACULTY' : 'STUDENT';
+          const passSpec = resolveInitialAccountPassword({ role: targetRole });
+          const oneTimePassword = passSpec.password;
+          const expiresAt = passSpec.expiresAt;
           const inserted = await db
             .insert(users)
             .values({
@@ -6866,7 +7492,7 @@ router.post('/import/commit', requireAuth, requireRoles(...ADMIN_ROLES), async (
               fullName: name,
               dob: dobNorm.value,
               fatherName,
-              role: isNonFac ? 'NON_FACULTY' : 'STUDENT',
+              role: targetRole,
               passwordHash: hashPassword(oneTimePassword),
               tempPasswordExpiresAt: expiresAt,
               mustResetPassword: true,
@@ -6885,16 +7511,28 @@ router.post('/import/commit', requireAuth, requireRoles(...ADMIN_ROLES), async (
             .onConflictDoNothing()
             .returning({ id: users.id });
           if (inserted.length > 0) {
-            await deliverOneTimePasswordEmail({
-              to: email,
-              recipientName: name,
-              loginId,
-              temporaryPassword: oneTimePassword,
-              expiresAt,
-              heading: 'Your VVCE SmartCampus Account Is Ready',
-              subject: '[VVCE SmartCampus] Account Created — One-Time Password',
-              intro: `Your VVCE SmartCampus account has been created. Use the one-time password below within ${ONE_TIME_PASSWORD_TTL_HOURS} hours to sign in and choose your personal password.`,
-            });
+            if (passSpec.usedDefaultPassword) {
+              await deliverDefaultPasswordNoticeEmail({
+                to: email,
+                recipientName: name,
+                loginId,
+                expiresAt,
+                heading: 'Your VVCE SmartCampus Account Is Ready',
+                subject: '[VVCE SmartCampus] Account Created',
+                intro: `Your VVCE SmartCampus account has been created. Sign in within ${ONE_TIME_PASSWORD_TTL_HOURS} hours using the institutional initial password and set your personal password.`,
+              });
+            } else {
+              await deliverOneTimePasswordEmail({
+                to: email,
+                recipientName: name,
+                loginId,
+                temporaryPassword: oneTimePassword,
+                expiresAt,
+                heading: 'Your VVCE SmartCampus Account Is Ready',
+                subject: '[VVCE SmartCampus] Account Created — One-Time Password',
+                intro: `Your VVCE SmartCampus account has been created. Use the one-time password below within ${ONE_TIME_PASSWORD_TTL_HOURS} hours to sign in and choose your personal password.`,
+              });
+            }
             importedRows += 1;
           } else {
             skippedRows += 1;

@@ -19,6 +19,7 @@ export type UserRole =
 
 export type AccountStatus =
   | 'ACTIVE'
+  | 'PENDING_APPROVAL'
   | 'DISABLED'
   | 'TRANSFERRED_OUT'
   | 'PASSED_OUT'
@@ -580,6 +581,28 @@ export function toAuthenticatedUser(row: typeof users.$inferSelect): Authenticat
   };
 }
 
+const PASSWORD_RESET_EXEMPT_PATHS = new Set([
+  '/auth/me',
+  '/auth/change-password',
+  '/auth/logout',
+]);
+
+export function isPasswordResetExemptPath(path: string | undefined | null): boolean {
+  const clean = String(path || '/').replace(/\/+$/, '') || '/';
+  return PASSWORD_RESET_EXEMPT_PATHS.has(clean);
+}
+
+function enforcePasswordResetGate(req: AuthRequest, res: Response, next: NextFunction): void {
+  if (req.authUser?.mustResetPassword && !isPasswordResetExemptPath(req.path)) {
+    res.status(403).json({
+      error: 'Password change required before accessing SmartCampus. Please update your password to continue.',
+      code: 'PASSWORD_RESET_REQUIRED',
+    });
+    return;
+  }
+  next();
+}
+
 export async function requireAuth(req: AuthRequest, res: Response, next: NextFunction) {
   const { token, source } = extractRequestToken(req);
   if (!token || !source) {
@@ -618,7 +641,7 @@ export async function requireAuth(req: AuthRequest, res: Response, next: NextFun
       req.authTokenSource = source;
       req.authSessionToken = token;
       req.authRememberSession = Boolean(sessionPayload.rem);
-      return next();
+      return enforcePasswordResetGate(req, res, next);
     } catch (err) {
       console.error('Session user lookup error:', err);
       return res.status(500).json({ error: 'Unable to verify session right now.' });
@@ -633,7 +656,7 @@ export async function requireAuth(req: AuthRequest, res: Response, next: NextFun
       if (rows[0] && rows[0].active && (!rows[0].accountStatus || rows[0].accountStatus === 'ACTIVE')) {
         req.authUser = toAuthenticatedUser(rows[0]);
         req.authTokenSource = 'bearer';
-        return next();
+        return enforcePasswordResetGate(req, res, next);
       }
       return res.status(401).json({ error: 'Authenticated Google account is inactive or not yet linked.' });
     } catch {

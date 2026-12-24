@@ -1768,35 +1768,22 @@ async function runSeed(): Promise<void> {
   seeded = true;
 }
 
-// Strict Google Sign-In lookup: ONLY existing @vvce.ac.in accounts are permitted
-export async function syncGoogleUser(uid: string, email: string, _fullName: string, avatarUrl?: string | null) {
+// Strict Google Sign-In lookup & linking: delegates to shared googleAccountService
+export async function syncGoogleUser(
+  uid: string,
+  email: string,
+  fullName: string,
+  avatarUrl?: string | null,
+  emailVerified: boolean = true
+) {
   await ensureSeeded();
-  const normalizedEmail = email.trim().toLowerCase();
-
-  if (!isAllowedCollegeEmail(normalizedEmail)) {
-    throw new Error(BLOCKED_PERSONAL_EMAIL_MESSAGE);
-  }
-
-  const existingByEmail = await db
-    .select()
-    .from(users)
-    .where(sql`LOWER(${users.email}) = ${normalizedEmail}`)
-    .limit(1);
-
-  if (!existingByEmail[0]) {
-    const err = new Error('Account not found.') as Error & { code?: string };
-    err.code = 'ACCOUNT_NOT_FOUND';
-    throw err;
-  }
-
-  const [updated] = await db
-    .update(users)
-    .set({
-      uid,
-      avatarUrl: avatarUrl || existingByEmail[0].avatarUrl,
-    })
-    .where(eq(users.id, existingByEmail[0].id))
-    .returning();
-
-  return updated || existingByEmail[0];
+  const { resolveGoogleSignInAccount } = await import('./googleAccountService.ts');
+  const result = await resolveGoogleSignInAccount({
+    uid,
+    email,
+    fullName,
+    avatarUrl,
+    emailVerified,
+  });
+  return result.user;
 }

@@ -698,6 +698,7 @@ export async function ensureLocalSchemaReady(): Promise<void> {
           await pool.query(schemaSql);
         }
         await pool.query(EXTENDED_TABLES_SQL);
+        await ensureSafeIdentifierUniqueIndexes((sqlText) => pool.query(sqlText));
         return;
       }
       const client = getPgliteClient();
@@ -714,12 +715,53 @@ export async function ensureLocalSchemaReady(): Promise<void> {
         await client.exec(schemaSql);
       }
       await client.exec(EXTENDED_TABLES_SQL);
+      await ensureSafeIdentifierUniqueIndexes(async (sqlText) => {
+        const res = await client.query<Record<string, unknown>>(sqlText);
+        return { rows: res.rows || [] };
+      });
     })().catch((err) => {
       global._pgliteSchemaReady = undefined;
       throw err;
     });
   }
   await global._pgliteSchemaReady;
+}
+
+async function ensureSafeIdentifierUniqueIndexes(
+  runQuery: (sqlText: string) => Promise<{ rows: Array<Record<string, unknown>> }>
+): Promise<void> {
+  const checks = [
+    {
+      name: 'email (case-insensitive)',
+      dupSql: `SELECT LOWER(TRIM("email")) AS dup_key, COUNT(*)::int AS cnt FROM "users" GROUP BY 1 HAVING COUNT(*) > 1`,
+      indexSql: `CREATE UNIQUE INDEX IF NOT EXISTS "uq_users_email_lower" ON "users" (LOWER(TRIM("email")))`,
+    },
+    {
+      name: 'PRN (normalized)',
+      dupSql: `SELECT UPPER(REPLACE("prn", ' ', '')) AS dup_key, COUNT(*)::int AS cnt FROM "users" WHERE "prn" IS NOT NULL AND TRIM("prn") <> '' GROUP BY 1 HAVING COUNT(*) > 1`,
+      indexSql: `CREATE UNIQUE INDEX IF NOT EXISTS "uq_users_prn_norm" ON "users" (UPPER(REPLACE("prn", ' ', ''))) WHERE "prn" IS NOT NULL AND TRIM("prn") <> ''`,
+    },
+    {
+      name: 'Employee ID (normalized)',
+      dupSql: `SELECT UPPER(REPLACE("employee_id", ' ', '')) AS dup_key, COUNT(*)::int AS cnt FROM "users" WHERE "employee_id" IS NOT NULL AND TRIM("employee_id") <> '' GROUP BY 1 HAVING COUNT(*) > 1`,
+      indexSql: `CREATE UNIQUE INDEX IF NOT EXISTS "uq_users_employee_id_norm" ON "users" (UPPER(REPLACE("employee_id", ' ', ''))) WHERE "employee_id" IS NOT NULL AND TRIM("employee_id") <> ''`,
+    },
+  ];
+
+  for (const check of checks) {
+    try {
+      const dupRes = await runQuery(check.dupSql);
+      if (dupRes.rows && dupRes.rows.length > 0) {
+        console.warn(
+          `[db] Duplicate ${check.name} values detected (${dupRes.rows.length} group(s)). Skipping unique index creation; no records were merged or deleted. Review via Admin > Users > Duplicate Report.`
+        );
+        continue;
+      }
+      await runQuery(check.indexSql);
+    } catch (err) {
+      console.warn(`[db] Could not verify/create unique index for ${check.name}:`, err instanceof Error ? err.message : err);
+    }
+  }
 }
 
 export const db: NodePgDatabase<typeof schema> = useCloudSql

@@ -11,6 +11,7 @@ export type UserRole =
 
 export type AccountStatus =
   | 'ACTIVE'
+  | 'PENDING_APPROVAL'
   | 'DISABLED'
   | 'TRANSFERRED_OUT'
   | 'PASSED_OUT'
@@ -130,6 +131,29 @@ export interface ManagedUser {
   disabledEffectiveDate?: string | null;
   lastLoginAt?: string | null;
   isDemo: boolean;
+  googleLinked?: boolean;
+  joiningYear?: number | null;
+  pendingOnboarding?: {
+    suggestedBatch?: string | null;
+    suggestedBranch?: string | null;
+    suggestedSerial?: string | null;
+    isStudentPattern?: boolean;
+    needsAdminReview?: boolean;
+    reviewReason?: string | null;
+    prn?: string | null;
+    joiningYear?: number | null;
+    branchCode?: string | null;
+    departmentCode?: string | null;
+    branchLabel?: string | null;
+    emailDerived?: boolean;
+    adminEdited?: boolean;
+    verified?: boolean;
+    approved?: boolean;
+    source?: string;
+    createdAt?: string;
+    approvedAt?: string;
+    approvedBy?: number;
+  } | null;
   createdAt?: string;
 }
 

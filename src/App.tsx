@@ -366,7 +366,7 @@ export default function App() {
 
   // Load workspace data when authenticated (with PWA offline fallback)
   const refreshWorkspace = useCallback(async () => {
-    if (!user) return;
+    if (!user || user.mustResetPassword) return;
     setDataLoading(true);
     try {
       const [refData, ttData, evData, notifData] = await Promise.all([
@@ -405,7 +405,7 @@ export default function App() {
   }, [user]);
 
   useEffect(() => {
-    if (user) {
+    if (user && !user.mustResetPassword) {
       refreshWorkspace();
       if (['FACULTY', 'HOD', 'DEAN', 'DEPT_ADMIN', 'COLLEGE_ADMIN', 'SUPER_ADMIN'].includes(user.role)) {
         setMyStudentsChecked(false);
@@ -909,6 +909,7 @@ export default function App() {
 
   const navigateTo = useCallback(
     (sec: NavSection, opts?: { deptId?: number | null; facultyId?: number | null; replace?: boolean }) => {
+      if (user?.mustResetPassword) return;
       const safeRoute = resolveAuthorizedRoute(
         {
           nav: sec,
@@ -925,7 +926,7 @@ export default function App() {
       syncRouteToHistory(safeRoute, opts?.replace ? 'replace' : 'push');
       window.scrollTo({ top: 0, behavior: 'smooth' });
     },
-    [allowedNavIds, defaultNavForRole, syncRouteToHistory]
+    [user?.mustResetPassword, allowedNavIds, defaultNavForRole, syncRouteToHistory]
   );
 
   const handleDepartmentChange = useCallback(
@@ -1349,7 +1350,11 @@ export default function App() {
 
           {/* WORKSPACE CONTENT WITH SMOOTH COMPOSITOR PAGE TRANSITIONS */}
           <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 pb-24 lg:pb-10">
-            {dataLoading && reference.departments.length === 0 ? (
+            {user.mustResetPassword ? (
+              <div className="py-16 text-center text-sm text-slate-500">
+                Complete the mandatory password update to access VVCE SmartCampus.
+              </div>
+            ) : dataLoading && reference.departments.length === 0 ? (
               <div className="py-12 text-center text-sm text-slate-500">
                 Syncing VVCE SmartCampus workspace...
               </div>

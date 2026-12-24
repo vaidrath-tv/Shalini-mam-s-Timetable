@@ -62,8 +62,14 @@ const ROLE_LABELS: Record<UserRole, string> = {
   STUDENT: 'Student',
 };
 
+function formatRoleLabel(role: string): string {
+  if (role === 'UNASSIGNED') return 'Unassigned (Needs Review)';
+  return ROLE_LABELS[role as UserRole] || role;
+}
+
 const ACCOUNT_STATUS_META: Record<AccountStatus, { label: string; dot: string; text: string }> = {
   ACTIVE: { label: 'Active', dot: 'bg-emerald-500', text: 'text-emerald-700 dark:text-emerald-400' },
+  PENDING_APPROVAL: { label: 'Pending Approval', dot: 'bg-amber-500', text: 'text-amber-700 dark:text-amber-400' },
   DISABLED: { label: 'Disabled', dot: 'bg-rose-500', text: 'text-rose-600 dark:text-rose-400' },
   TRANSFERRED_OUT: { label: 'Transferred Out', dot: 'bg-amber-500', text: 'text-amber-700 dark:text-amber-400' },
   PASSED_OUT: { label: 'Passed Out', dot: 'bg-slate-400', text: 'text-slate-600 dark:text-slate-400' },
@@ -102,9 +108,24 @@ interface RowValidationError {
   reason: string;
 }
 
+interface ImportMatchedPreviewItem {
+  row: number;
+  email: string;
+  loginId: string;
+  fullName: string;
+  action: 'UPDATE_PENDING' | 'UPDATE_EXISTING';
+  accountStatus: string | null;
+  fillEmptyFields: string[];
+  overwriteFields: Array<{ field: string; existingValue: string; incomingValue: string }>;
+}
+
 interface ServerValidationResult {
   totalRows: number;
   validCount: number;
+  createCount?: number;
+  updatePendingCount?: number;
+  updateExistingCount?: number;
+  overwriteCount?: number;
   invalidCount: number;
   duplicateCount: number;
   missingFieldsCount: number;
@@ -112,12 +133,39 @@ interface ServerValidationResult {
   blockedColumns: string[];
   privacyNote: string | null;
   rowErrors: RowValidationError[];
+  matchedPreview?: ImportMatchedPreviewItem[];
+}
+
+interface DuplicateGroupReport {
+  key: string;
+  count: number;
+  users: Array<{
+    id: number;
+    fullName: string;
+    email: string;
+    prn: string | null;
+    employeeId: string | null;
+    role: string;
+    accountStatus: string;
+    active: boolean;
+    googleLinked: boolean;
+  }>;
+}
+
+interface DuplicateReportResponse {
+  emails: DuplicateGroupReport[];
+  prns: DuplicateGroupReport[];
+  employeeIds: DuplicateGroupReport[];
+  totalDuplicateGroups: number;
 }
 
 interface ImportSummary {
   jobId: number;
   totalRows: number;
   importedCount: number;
+  linkedPendingCount?: number;
+  updatedExistingCount?: number;
+  skippedOverwriteCount?: number;
   failedCount: number;
   duplicateCount: number;
   invalidCount: number;
@@ -298,11 +346,34 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
   const [rawRows, setRawRows] = useState<Record<string, string>[]>([]);
   const [colMap, setColMap] = useState<Record<string, string>>({});
   const [importValidOnly, setImportValidOnly] = useState(true);
+  const [confirmOverwrite, setConfirmOverwrite] = useState(false);
+  const [approvePendingOnImport, setApprovePendingOnImport] = useState(false);
   const [serverValidation, setServerValidation] = useState<ServerValidationResult | null>(null);
   const [validatingServer, setValidatingServer] = useState(false);
   const [importing, setImporting] = useState(false);
   const [importSummary, setImportSummary] = useState<ImportSummary | null>(null);
   const [importErr, setImportErr] = useState<string | null>(null);
+
+  // Pending Google Sign-In Approvals & Duplicate Identifier Report
+  const [approveTarget, setApproveTarget] = useState<ManagedUser | null>(null);
+  const [approveForm, setApproveForm] = useState({
+    fullName: '',
+    role: '' as UserRole | '',
+    prn: '',
+    employeeId: '',
+    departmentId: String(user.departmentId || reference.departments[0]?.id || ''),
+    semester: '1',
+    sectionId: '',
+    labBatch: 'B1',
+    academicYear: '2026-27',
+    issuePassword: false,
+  });
+  const [approveSaving, setApproveSaving] = useState(false);
+  const [approveErr, setApproveErr] = useState<string | null>(null);
+  const [showDuplicatesModal, setShowDuplicatesModal] = useState(false);
+  const [duplicatesLoading, setDuplicatesLoading] = useState(false);
+  const [duplicatesReport, setDuplicatesReport] = useState<DuplicateReportResponse | null>(null);
+  const [duplicatesErr, setDuplicatesErr] = useState<string | null>(null);
 
   const loadUsers = async () => {
     setLoading(true);
@@ -514,7 +585,8 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
         const created = await apiFetch<
           ManagedUser & {
             temporaryPassword?: string;
-            deliveryStatus?: 'EMAILED' | 'SHOW_ONCE';
+            usedDefaultPassword?: boolean;
+            deliveryStatus?: 'EMAILED' | 'SHOW_ONCE' | 'DEFAULT_POLICY';
             tempPasswordExpiresAt?: string;
             roomAllocation?: AutoRoomAllocationResult | null;
           }
@@ -534,7 +606,9 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
           });
         }
         const deliveryNote =
-          created.deliveryStatus === 'EMAILED'
+          created.deliveryStatus === 'DEFAULT_POLICY'
+            ? 'Provisioned with the institutional default password (expires in 72 hours; forced change at first login).'
+            : created.deliveryStatus === 'EMAILED'
             ? 'A 72-hour one-time password was emailed to their college address.'
             : created.temporaryPassword
             ? 'SMTP is not configured — share the one-time 72-hour password shown in the popup securely.'
@@ -727,7 +801,8 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
       const res = await apiFetch<{
         updated: boolean;
         mustResetPassword: boolean;
-        deliveryStatus?: 'EMAILED' | 'SHOW_ONCE';
+        usedDefaultPassword?: boolean;
+        deliveryStatus?: 'EMAILED' | 'SHOW_ONCE' | 'DEFAULT_POLICY';
         tempPasswordExpiresAt?: string;
         temporaryPassword?: string;
       }>(`/api/users/${resetTarget.id}/reset-password`, {
@@ -752,6 +827,8 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
       setNotice(
         resetForceOnly
           ? `Flagged ${resetTarget.fullName} for mandatory password reset on next sign-in.`
+          : res.deliveryStatus === 'DEFAULT_POLICY'
+          ? `Reset ${resetTarget.fullName} using the institutional default password policy (expires in 72 hours; forced change at next sign-in).`
           : res.deliveryStatus === 'EMAILED'
           ? `A 72-hour one-time password was emailed to ${resetTarget.email}. Mandatory change on next sign-in is enabled.`
           : `Issued a 72-hour one-time password for ${resetTarget.fullName}. Mandatory change on next sign-in is enabled.`
@@ -1127,6 +1204,8 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
           fileName: importFileName || `${importAccountType.toLowerCase()}-import.xlsx`,
           headers: rawHeaders,
           importValidOnly,
+          confirmOverwrite,
+          approvePending: approvePendingOnImport,
           rows: importValidation.mappedRows,
         }),
       });
@@ -1149,9 +1228,139 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
     setRawHeaders([]);
     setRawRows([]);
     setColMap({});
+    setConfirmOverwrite(false);
+    setApprovePendingOnImport(false);
     setServerValidation(null);
     setImportSummary(null);
     setImportErr(null);
+  };
+
+  const pendingAccounts = useMemo(
+    () => usersList.filter((u) => (u.accountStatus || (u.active ? 'ACTIVE' : 'DISABLED')) === 'PENDING_APPROVAL'),
+    [usersList]
+  );
+
+  const openApproveModal = (u: ManagedUser) => {
+    const needsReview =
+      Boolean(u.pendingOnboarding?.needsAdminReview) || (u.role as string) === 'UNASSIGNED';
+    const deptCode = (
+      u.pendingOnboarding?.departmentCode ||
+      u.pendingOnboarding?.suggestedBranch ||
+      ''
+    ).toUpperCase();
+    const matchedDept = deptCode
+      ? reference.departments.find((d) => d.code.toUpperCase() === deptCode)
+      : undefined;
+    const derivedYear =
+      u.pendingOnboarding?.joiningYear ||
+      u.joiningYear ||
+      (u.pendingOnboarding?.suggestedBatch ? Number(u.pendingOnboarding.suggestedBatch) : null);
+
+    setApproveTarget(u);
+    setApproveErr(null);
+    setApproveForm({
+      fullName: u.fullName || '',
+      role: needsReview ? '' : ((u.role as UserRole) || 'STUDENT'),
+      prn: u.prn || u.pendingOnboarding?.prn || '',
+      employeeId: u.employeeId || '',
+      departmentId: needsReview
+        ? u.departmentId
+          ? String(u.departmentId)
+          : ''
+        : String(
+            u.departmentId || matchedDept?.id || user.departmentId || reference.departments[0]?.id || ''
+          ),
+      semester: String(u.semester || 1),
+      sectionId: u.sectionId ? String(u.sectionId) : '',
+      labBatch: u.labBatch || 'B1',
+      academicYear:
+        u.academicYear ||
+        (derivedYear ? `${derivedYear}-${String(derivedYear + 1).slice(-2)}` : '2026-27'),
+      issuePassword: false,
+    });
+  };
+
+  const handleApproveSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!approveTarget) return;
+    if (!approveForm.role) {
+      setApproveErr('Please select a verified role before approving this account.');
+      return;
+    }
+    const selectedRole = approveForm.role as UserRole;
+    setApproveSaving(true);
+    setApproveErr(null);
+    try {
+      const isStudent = selectedRole === 'STUDENT' || selectedRole === 'CR';
+      const res = await apiFetch<{
+        approved: boolean;
+        deliveryStatus?: string;
+        temporaryPassword?: string;
+      }>(`/api/users/${approveTarget.id}/approve`, {
+        method: 'POST',
+        body: JSON.stringify({
+          fullName: approveForm.fullName.trim(),
+          role: selectedRole,
+          prn: isStudent ? approveForm.prn.trim() : null,
+          employeeId: !isStudent ? approveForm.employeeId.trim().toUpperCase() : null,
+          departmentId: approveForm.departmentId ? Number(approveForm.departmentId) : null,
+          semester: isStudent ? Number(approveForm.semester) || 1 : null,
+          sectionId: isStudent && approveForm.sectionId ? Number(approveForm.sectionId) : null,
+          labBatch: isStudent ? approveForm.labBatch.trim() || 'B1' : null,
+          academicYear: approveForm.academicYear.trim() || '2026-27',
+          issuePassword: approveForm.issuePassword,
+        }),
+      });
+      if (res.temporaryPassword) {
+        setCreatedCredModal({
+          name: approveForm.fullName.trim() || approveTarget.fullName,
+          loginId: (isStudent ? approveForm.prn : approveForm.employeeId) || approveTarget.email,
+          role: formatRoleLabel(selectedRole),
+          department: approveForm.departmentId ? deptMap.get(Number(approveForm.departmentId))?.code || 'VVCE' : 'Central',
+          temporaryPassword: res.temporaryPassword,
+        });
+      }
+      setNotice(
+        `Approved ${approveTarget.email} as ${formatRoleLabel(selectedRole)}.` +
+          (res.deliveryStatus === 'DEFAULT_POLICY'
+            ? ' Provisioned with the institutional default password policy (expires in 72 hours).'
+            : '')
+      );
+      setApproveTarget(null);
+      await loadUsers();
+      onRefreshWorkspace?.();
+    } catch (err) {
+      setApproveErr(err instanceof Error ? err.message : 'Unable to approve pending account.');
+    } finally {
+      setApproveSaving(false);
+    }
+  };
+
+  const handleRejectPending = async (u: ManagedUser) => {
+    try {
+      await apiFetch(`/api/users/${u.id}/reject`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: 'Rejected during pending Google account review.' }),
+      });
+      toast.success(`Rejected pending account ${u.email}.`);
+      await loadUsers();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to reject pending account.');
+    }
+  };
+
+  const handleOpenDuplicatesModal = async () => {
+    setShowDuplicatesModal(true);
+    setDuplicatesLoading(true);
+    setDuplicatesErr(null);
+    try {
+      const report = await apiFetch<DuplicateReportResponse>('/api/users/duplicates');
+      setDuplicatesReport(report);
+    } catch (err) {
+      setDuplicatesErr(err instanceof Error ? err.message : 'Unable to check duplicate identifiers.');
+    } finally {
+      setDuplicatesLoading(false);
+    }
   };
 
   const isStudentForm = accForm.role === 'STUDENT' || accForm.role === 'CR';
@@ -1210,6 +1419,14 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
           </button>
           <button
             type="button"
+            onClick={handleOpenDuplicatesModal}
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-amber-200 dark:border-amber-800/70 bg-white dark:bg-[#111C2E] hover:bg-amber-50 dark:hover:bg-amber-950/30 text-amber-800 dark:text-amber-300 text-xs font-semibold transition-colors cursor-pointer"
+          >
+            <AlertTriangle className="w-3.5 h-3.5" />
+            Check Duplicates
+          </button>
+          <button
+            type="button"
             onClick={handleExportCsv}
             className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111C2E] hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-medium transition-colors cursor-pointer"
           >
@@ -1218,6 +1435,30 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Pending Google Sign-In Approvals Banner */}
+      {pendingAccounts.length > 0 && (
+        <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/80 dark:bg-amber-950/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="text-xs text-amber-900 dark:text-amber-200">
+            <p className="font-bold">
+              {pendingAccounts.length} Pending Google Sign-In Account{pendingAccounts.length === 1 ? '' : 's'} Awaiting Approval
+            </p>
+            <p className="mt-0.5 text-amber-800 dark:text-amber-300">
+              Review email-verified student details (PRN, joining year, branch) and any accounts flagged for manual role and identifier review before activating access.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setStatusFilter('PENDING_APPROVAL');
+              setPage(1);
+            }}
+            className="self-start sm:self-auto px-3.5 py-2 rounded-lg bg-[#0F294A] dark:bg-amber-500 text-white dark:text-slate-950 text-xs font-semibold cursor-pointer shrink-0"
+          >
+            View Pending ({pendingAccounts.length})
+          </button>
+        </div>
+      )}
 
       {/* KPI Summary Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
@@ -1558,12 +1799,17 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
                     </td>
                     <td className="py-3.5 px-4 text-xs">
                       <div className="font-semibold text-[#0F294A] dark:text-amber-400">
-                        {ROLE_LABELS[u.role] || u.role}
+                        {formatRoleLabel(u.role)}
                       </div>
                       <div className="mt-0.5 flex items-center gap-1.5 flex-wrap">
                         <span className={`inline-block w-1.5 h-1.5 rounded-full ${statusMeta.dot}`} />
                         <span className={`font-medium ${statusMeta.text}`}>{statusMeta.label}</span>
-                        {u.passwordNotSet ? (
+                        {u.googleLinked && (
+                          <span className="text-[10px] font-semibold text-sky-700 dark:text-sky-400">· Google linked</span>
+                        )}
+                        {effectiveStatus === 'PENDING_APPROVAL' ? (
+                          <span className="text-[11px] font-medium text-amber-700 dark:text-amber-400">· Awaiting admin approval</span>
+                        ) : u.passwordNotSet ? (
                           <span className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">· Needs one-time password</span>
                         ) : u.mustResetPassword &&
                           u.tempPasswordExpiresAt &&
@@ -1573,7 +1819,21 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
                           <span className="text-[11px] text-amber-700 dark:text-amber-400">· Reset pending</span>
                         ) : null}
                       </div>
-                      {effectiveStatus !== 'ACTIVE' && u.disabledReason && (
+                      {effectiveStatus === 'PENDING_APPROVAL' &&
+                        (u.pendingOnboarding?.needsAdminReview || (u.role as string) === 'UNASSIGNED') && (
+                          <div className="text-[11px] text-rose-700 dark:text-rose-300 mt-0.5">
+                            Needs admin review — {u.pendingOnboarding?.reviewReason || 'no role or PRN assigned automatically'}
+                          </div>
+                        )}
+                      {effectiveStatus === 'PENDING_APPROVAL' &&
+                        !u.pendingOnboarding?.needsAdminReview &&
+                        (u.role as string) !== 'UNASSIGNED' &&
+                        u.pendingOnboarding?.isStudentPattern && (
+                          <div className="text-[11px] text-amber-800 dark:text-amber-300 mt-0.5">
+                            Email-verified PRN: {u.prn || u.pendingOnboarding.prn || '—'} · Joining {u.pendingOnboarding.joiningYear || u.joiningYear || u.pendingOnboarding.suggestedBatch || '—'} · {u.pendingOnboarding.departmentCode || u.pendingOnboarding.suggestedBranch || '—'}
+                          </div>
+                        )}
+                      {effectiveStatus !== 'ACTIVE' && effectiveStatus !== 'PENDING_APPROVAL' && u.disabledReason && (
                         <div className="text-[11px] text-rose-600 dark:text-rose-400 mt-0.5 truncate max-w-[220px]" title={u.disabledReason}>
                           {u.disabledReason}
                           {u.disabledEffectiveDate ? ` (${u.disabledEffectiveDate})` : ''}
@@ -1595,7 +1855,25 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
                           </span>
                         ) : (
                           <>
-                            {isStudentOrCr && (
+                            {effectiveStatus === 'PENDING_APPROVAL' && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => openApproveModal(u)}
+                                  className="px-2.5 py-1.5 rounded-md bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-semibold cursor-pointer"
+                                >
+                                  Approve
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleRejectPending(u)}
+                                  className="px-2.5 py-1.5 rounded-md border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-[11px] font-medium cursor-pointer"
+                                >
+                                  Reject
+                                </button>
+                              </>
+                            )}
+                            {effectiveStatus !== 'PENDING_APPROVAL' && isStudentOrCr && (
                               <button
                                 type="button"
                                 onClick={() => handleToggleCR(u)}
@@ -2731,17 +3009,97 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
                   </div>
                 )}
 
-                <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={importValidOnly}
-                    onChange={(e) => setImportValidOnly(e.target.checked)}
-                    className="rounded border-slate-300"
-                  />
-                  <span>
-                    <strong>Import valid rows only</strong> (skip rows with duplicate IDs, missing fields, or invalid email/semester/section)
-                  </span>
-                </label>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 px-3 py-2">
+                    <span className="text-slate-500">New accounts:</span>{' '}
+                    <strong className="font-mono text-slate-900 dark:text-white">{serverValidation.createCount ?? serverValidation.validCount}</strong>
+                  </div>
+                  <div className="rounded-lg border border-sky-200 dark:border-sky-900/50 px-3 py-2">
+                    <span className="text-sky-700 dark:text-sky-400">Pending matches:</span>{' '}
+                    <strong className="font-mono text-sky-800 dark:text-sky-300">{serverValidation.updatePendingCount ?? 0}</strong>
+                  </div>
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 px-3 py-2">
+                    <span className="text-slate-500">Existing matches:</span>{' '}
+                    <strong className="font-mono text-slate-900 dark:text-white">{serverValidation.updateExistingCount ?? 0}</strong>
+                  </div>
+                  <div className="rounded-lg border border-amber-200 dark:border-amber-900/50 px-3 py-2">
+                    <span className="text-amber-700 dark:text-amber-400">Overwrite diffs:</span>{' '}
+                    <strong className="font-mono text-amber-800 dark:text-amber-300">{serverValidation.overwriteCount ?? 0}</strong>
+                  </div>
+                </div>
+
+                {serverValidation.matchedPreview && serverValidation.matchedPreview.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                      Email-Matched Accounts ({serverValidation.matchedPreview.length})
+                    </div>
+                    <div className="rounded-lg border border-slate-200 dark:border-slate-800 max-h-44 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 text-xs">
+                      {serverValidation.matchedPreview.map((m, idx) => (
+                        <div key={idx} className="px-3.5 py-2 space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-medium text-slate-900 dark:text-white">
+                              Row {m.row}: <span className="font-mono">{m.email}</span> ({m.loginId})
+                            </span>
+                            <span className="text-[10px] font-semibold uppercase text-sky-700 dark:text-sky-400">
+                              {m.action === 'UPDATE_PENDING' ? 'Link PRN to pending' : 'Update existing'}
+                            </span>
+                          </div>
+                          {m.fillEmptyFields.length > 0 && (
+                            <div className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                              Will fill empty: {m.fillEmptyFields.join(', ')}
+                            </div>
+                          )}
+                          {m.overwriteFields.length > 0 && (
+                            <div className="text-[11px] text-amber-700 dark:text-amber-400">
+                              Would overwrite:{' '}
+                              {m.overwriteFields.map((d) => `${d.field} ("${d.existingValue}" → "${d.incomingValue}")`).join(', ')}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="space-y-2">
+                  <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={importValidOnly}
+                      onChange={(e) => setImportValidOnly(e.target.checked)}
+                      className="rounded border-slate-300"
+                    />
+                    <span>
+                      <strong>Import valid rows only</strong> (skip rows with conflicting IDs, missing fields, or invalid email/semester/section)
+                    </span>
+                  </label>
+                  {(serverValidation.overwriteCount ?? 0) > 0 && (
+                    <label className="flex items-center gap-2 text-xs text-amber-900 dark:text-amber-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={confirmOverwrite}
+                        onChange={(e) => setConfirmOverwrite(e.target.checked)}
+                        className="rounded border-amber-400"
+                      />
+                      <span>
+                        <strong>Confirm overwrite:</strong> allow replacing existing non-empty fields on matched accounts (leave unchecked to preserve existing data)
+                      </span>
+                    </label>
+                  )}
+                  {(serverValidation.updatePendingCount ?? 0) > 0 && (
+                    <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={approvePendingOnImport}
+                        onChange={(e) => setApprovePendingOnImport(e.target.checked)}
+                        className="rounded border-slate-300"
+                      />
+                      <span>
+                        Also activate matched pending Google accounts after attaching their official PRN/ID
+                      </span>
+                    </label>
+                  )}
+                </div>
 
                 <div className="flex justify-between pt-2">
                   <button
@@ -2964,6 +3322,257 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
             </div>
           </div>
         )}
+      </AnimatedModal>
+
+      {/* Approve Pending Google Sign-In Account Modal */}
+      <AnimatedModal
+        open={Boolean(approveTarget)}
+        onClose={() => setApproveTarget(null)}
+        title="Approve Pending Account"
+        subtitle={approveTarget ? `${approveTarget.email} · Verify details before activation` : ''}
+        maxWidthClass="max-w-lg"
+      >
+        {approveTarget && (
+          <form onSubmit={handleApproveSubmit} className="space-y-3.5 text-xs">
+            {(approveTarget.pendingOnboarding?.needsAdminReview || (approveTarget.role as string) === 'UNASSIGNED') ? (
+              <div className="rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 p-3 text-rose-900 dark:text-rose-200">
+                <p className="font-semibold">Admin review required — no role or PRN was assigned automatically.</p>
+                <p className="mt-1 text-[11px]">
+                  {approveTarget.pendingOnboarding?.reviewReason || 'This email did not match a verified VVCE student branch format. Select the correct role and identifiers below.'}
+                </p>
+              </div>
+            ) : approveTarget.pendingOnboarding?.isStudentPattern ? (
+              <div className="rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 p-3 text-amber-900 dark:text-amber-200">
+                <p className="font-semibold">Derived from verified Google student email (review before approving):</p>
+                <p className="mt-1 font-mono text-[11px]">
+                  PRN: {approveTarget.prn || approveTarget.pendingOnboarding.prn || '—'} · Joining Year: {approveTarget.pendingOnboarding.joiningYear || approveTarget.joiningYear || approveTarget.pendingOnboarding.suggestedBatch || '—'} · Branch: {approveTarget.pendingOnboarding.departmentCode || approveTarget.pendingOnboarding.suggestedBranch || '—'}
+                </p>
+              </div>
+            ) : null}
+
+            {approveErr && (
+              <div className="rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 px-3 py-2 text-rose-700 dark:text-rose-300">
+                {approveErr}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="sm:col-span-2">
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Full Name *</label>
+                <input
+                  type="text"
+                  required
+                  value={approveForm.fullName}
+                  onChange={(e) => setApproveForm({ ...approveForm, fullName: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Verified Role *</label>
+                <select
+                  required
+                  value={approveForm.role}
+                  onChange={(e) => setApproveForm({ ...approveForm, role: e.target.value as UserRole | '' })}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
+                >
+                  <option value="">Select verified role...</option>
+                  {availableRoles.map((r) => (
+                    <option key={r.value} value={r.value}>{r.label}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  {approveForm.role === 'STUDENT' || approveForm.role === 'CR'
+                    ? 'Official PRN / USN *'
+                    : approveForm.role === ''
+                    ? 'PRN / Employee ID *'
+                    : 'Employee ID *'}
+                </label>
+                <input
+                  type="text"
+                  required
+                  placeholder={
+                    approveForm.role === 'STUDENT' || approveForm.role === 'CR'
+                      ? 'e.g. 26vvcecseaiml0198'
+                      : approveForm.role === ''
+                      ? 'Select a role first'
+                      : 'e.g. EMP1024'
+                  }
+                  value={approveForm.role === 'STUDENT' || approveForm.role === 'CR' ? approveForm.prn : approveForm.employeeId}
+                  onChange={(e) =>
+                    setApproveForm(
+                      approveForm.role === 'STUDENT' || approveForm.role === 'CR'
+                        ? { ...approveForm, prn: e.target.value }
+                        : { ...approveForm, employeeId: e.target.value }
+                    )
+                  }
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-slate-900 dark:text-white"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Department</label>
+                <select
+                  value={approveForm.departmentId}
+                  onChange={(e) => setApproveForm({ ...approveForm, departmentId: e.target.value, sectionId: '' })}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
+                >
+                  <option value="">Select department</option>
+                  {reference.departments.map((d) => (
+                    <option key={d.id} value={d.id}>{d.code} — {d.name}</option>
+                  ))}
+                </select>
+              </div>
+              {(approveForm.role === 'STUDENT' || approveForm.role === 'CR') && (
+                <>
+                  <div>
+                    <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Semester</label>
+                    <select
+                      value={approveForm.semester}
+                      onChange={(e) => setApproveForm({ ...approveForm, semester: e.target.value, sectionId: '' })}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
+                    >
+                      {[1, 2, 3, 4, 5, 6, 7, 8].map((s) => (
+                        <option key={s} value={s}>Semester {s}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Section</label>
+                    <select
+                      value={approveForm.sectionId}
+                      onChange={(e) => setApproveForm({ ...approveForm, sectionId: e.target.value })}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
+                    >
+                      <option value="">Unassigned</option>
+                      {reference.sections
+                        .filter(
+                          (s) =>
+                            String(s.departmentId) === approveForm.departmentId &&
+                            String(s.semester) === approveForm.semester
+                        )
+                        .map((s) => (
+                          <option key={s.id} value={s.id}>Section {s.name}</option>
+                        ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Academic Year</label>
+                    <input
+                      type="text"
+                      value={approveForm.academicYear}
+                      onChange={(e) => setApproveForm({ ...approveForm, academicYear: e.target.value })}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
+                    />
+                  </div>
+                </>
+              )}
+            </div>
+
+            <label className="flex items-center gap-2 text-slate-700 dark:text-slate-300 cursor-pointer pt-1">
+              <input
+                type="checkbox"
+                checked={approveForm.issuePassword}
+                onChange={(e) => setApproveForm({ ...approveForm, issuePassword: e.target.checked })}
+                className="rounded border-slate-300"
+              />
+              <span>Also set an initial password for PRN/ID login (forces password change at first sign-in, 72h expiry)</span>
+            </label>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setApproveTarget(null)}
+                className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={approveSaving}
+                className="px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-semibold cursor-pointer disabled:opacity-60"
+              >
+                {approveSaving ? 'Approving...' : 'Approve & Activate'}
+              </button>
+            </div>
+          </form>
+        )}
+      </AnimatedModal>
+
+      {/* Read-Only Duplicate Identifier Report Modal */}
+      <AnimatedModal
+        open={showDuplicatesModal}
+        onClose={() => setShowDuplicatesModal(false)}
+        title="Duplicate Identifier Report"
+        subtitle="Read-only check across college emails, PRNs, and Employee IDs — no accounts are merged or deleted automatically."
+        maxWidthClass="max-w-2xl"
+      >
+        <div className="space-y-4 text-xs">
+          {duplicatesLoading ? (
+            <div className="py-8 text-center text-slate-500">Scanning accounts for duplicate identifiers...</div>
+          ) : duplicatesErr ? (
+            <div className="rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 p-3 text-rose-700 dark:text-rose-300">
+              {duplicatesErr}
+            </div>
+          ) : duplicatesReport && duplicatesReport.totalDuplicateGroups === 0 ? (
+            <div className="rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 p-4 text-emerald-800 dark:text-emerald-300 flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>All college emails (case-insensitive), PRNs, and Employee IDs are unique.</span>
+            </div>
+          ) : duplicatesReport ? (
+            <div className="space-y-4 max-h-[60vh] overflow-y-auto">
+              {[
+                { label: 'Duplicate Emails (case-insensitive)', groups: duplicatesReport.emails },
+                { label: 'Duplicate PRNs / USNs', groups: duplicatesReport.prns },
+                { label: 'Duplicate Employee IDs', groups: duplicatesReport.employeeIds },
+              ].map(
+                (section) =>
+                  section.groups.length > 0 && (
+                    <div key={section.label} className="space-y-2">
+                      <h4 className="font-bold text-rose-700 dark:text-rose-400">
+                        {section.label} ({section.groups.length})
+                      </h4>
+                      {section.groups.map((g) => (
+                        <div
+                          key={g.key}
+                          className="rounded-lg border border-rose-200 dark:border-rose-900/50 p-3 space-y-1.5"
+                        >
+                          <div className="font-mono font-bold text-slate-900 dark:text-white">
+                            {g.key} ({g.count} records)
+                          </div>
+                          {g.users.map((du) => (
+                            <div
+                              key={du.id}
+                              className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-300 pl-2 border-l-2 border-rose-300 dark:border-rose-700"
+                            >
+                              <span>
+                                #{du.id} · <strong>{du.fullName}</strong> · {du.role} · {du.email}
+                                {du.prn ? ` · PRN: ${du.prn}` : ''}
+                                {du.employeeId ? ` · ID: ${du.employeeId}` : ''}
+                              </span>
+                              <span className="font-mono text-[10px]">
+                                {du.accountStatus}{du.googleLinked ? ' · Google linked' : ''}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      ))}
+                    </div>
+                  )
+              )}
+            </div>
+          ) : null}
+
+          <div className="flex justify-end pt-1">
+            <button
+              type="button"
+              onClick={() => setShowDuplicatesModal(false)}
+              className="px-4 py-2 rounded-lg bg-[#0F294A] dark:bg-amber-600 text-white font-semibold cursor-pointer"
+            >
+              Close
+            </button>
+          </div>
+        </div>
       </AnimatedModal>
     </div>
   );
