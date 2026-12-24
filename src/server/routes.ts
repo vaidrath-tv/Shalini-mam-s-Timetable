@@ -591,14 +591,26 @@ router.post('/auth/google', authRateLimiter(25, 15 * 60 * 1000), async (req, res
     }
 
     const synced = resolved.user;
-    if (resolved.isNew) {
+    if (resolved.isNew && resolved.autoApproved) {
+      await writeAudit({
+        action: 'GOOGLE_SIGNIN_STUDENT_AUTO_APPROVED',
+        entityType: 'user',
+        entityId: synced.id,
+        summary: `Auto-approved and activated new student account via verified Google Sign-In for ${synced.email} (PRN: ${synced.prn}).`,
+      });
+    } else if (resolved.isNew) {
       await writeAudit({
         action: 'GOOGLE_SIGNIN_PENDING_CREATED',
         entityType: 'user',
         entityId: synced.id,
-        summary: resolved.needsAdminReview
-          ? `Created pending account for admin review via Google Sign-In for ${synced.email} (no role or PRN assigned automatically).`
-          : `Created pending student account via Google Sign-In for ${synced.email} (derived PRN: ${synced.prn}, awaiting admin approval).`,
+        summary: `Created pending account for admin review via Google Sign-In for ${synced.email} (no role or PRN assigned automatically).`,
+      });
+    } else if (resolved.autoApproved) {
+      await writeAudit({
+        action: 'GOOGLE_SIGNIN_STUDENT_AUTO_APPROVED',
+        entityType: 'user',
+        entityId: synced.id,
+        summary: `Auto-approved previously pending student Google account ${synced.email} (PRN: ${synced.prn}).`,
       });
     } else if (resolved.linkedNow || resolved.filledFields.length > 0) {
       await writeAudit({
@@ -614,15 +626,14 @@ router.post('/auth/google', authRateLimiter(25, 15 * 60 * 1000), async (req, res
         action: 'LOGIN_BLOCKED',
         entityType: 'user',
         entityId: synced.id,
-        summary: `Blocked Google Sign-In for pending-approval account ${synced.email}.`,
+        summary: `Blocked Google Sign-In for pending-review account ${synced.email}.`,
       });
       return res.status(403).json({
-        error: resolved.needsAdminReview
-          ? 'Your @vvce.ac.in account has been queued for admin review. No role or PRN has been assigned automatically — please wait for VVCE Administration to verify and activate your account.'
-          : 'Your @vvce.ac.in student account has been registered as pending approval with your email-verified PRN and branch. Please wait for VVCE Administration to approve and activate your account.',
+        error:
+          'Your @vvce.ac.in account requires admin review before sign-in because it does not match a known student branch format. Please wait for VVCE Administration to assign your role and activate your account.',
         code: 'PENDING_APPROVAL',
         isNewPending: resolved.isNew,
-        needsAdminReview: resolved.needsAdminReview,
+        needsAdminReview: true,
       });
     }
 

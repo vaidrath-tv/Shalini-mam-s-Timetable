@@ -258,7 +258,7 @@ describe('Google Sign-In verification & strict student email parsing', () => {
     expect(rows).toHaveLength(0);
   });
 
-  it('creates new valid student Google sign-in as PENDING_APPROVAL with server-derived PRN, joining year, and dept link', async () => {
+  it('auto-approves new valid student Google sign-in as ACTIVE with server-derived PRN, joining year, and dept link', async () => {
     const { repo, rows } = createMemoryRepo();
     const res = await resolveGoogleSignInAccount(
       {
@@ -272,10 +272,11 @@ describe('Google Sign-In verification & strict student email parsing', () => {
     );
 
     expect(res.isNew).toBe(true);
+    expect(res.autoApproved).toBe(true);
     expect(res.needsAdminReview).toBe(false);
     expect(res.user.role).toBe('STUDENT');
-    expect(res.user.accountStatus).toBe('PENDING_APPROVAL');
-    expect(res.user.active).toBe(false);
+    expect(res.user.accountStatus).toBe('ACTIVE');
+    expect(res.user.active).toBe(true);
     expect(res.user.prn).toBe('26vvcecseaiml0198');
     expect(res.user.departmentId).toBe(DEFAULT_DEPTS['CSE-AIML']);
     expect(res.user.academicYear).toBe('2026-27');
@@ -291,10 +292,69 @@ describe('Google Sign-In verification & strict student email parsing', () => {
       departmentCode: 'CSE-AIML',
       verified: true,
       emailDerived: true,
-      approved: false,
+      approved: true,
+      autoApproved: true,
       source: 'GOOGLE_SIGNIN',
     });
     expect(rows).toHaveLength(1);
+  });
+
+  it('auto-approves a previously pending student Google account on next sign-in without activating disabled accounts', async () => {
+    const { repo } = createMemoryRepo([
+      {
+        id: 55,
+        uid: 'g-pending-student',
+        prn: '26vvcecse0015',
+        employeeId: null,
+        email: '26vvcecse0015@vvce.ac.in',
+        fullName: 'Previously Pending Student',
+        role: 'STUDENT',
+        departmentId: DEFAULT_DEPTS.CSE,
+        academicYear: '2026-27',
+        avatarUrl: null,
+        passwordHash: null,
+        accountStatus: 'PENDING_APPROVAL',
+        active: false,
+        mustResetPassword: false,
+        preferences: {
+          joiningYear: 2026,
+          pendingOnboarding: { source: 'GOOGLE_SIGNIN', needsAdminReview: false, approved: false },
+        },
+      },
+      {
+        id: 56,
+        uid: 'g-disabled-student',
+        prn: '26vvcecse0016',
+        employeeId: null,
+        email: '26vvcecse0016@vvce.ac.in',
+        fullName: 'Disabled Student',
+        role: 'STUDENT',
+        departmentId: DEFAULT_DEPTS.CSE,
+        academicYear: '2026-27',
+        avatarUrl: null,
+        passwordHash: null,
+        accountStatus: 'DISABLED',
+        active: false,
+        mustResetPassword: false,
+        preferences: {},
+      },
+    ]);
+
+    const approved = await resolveGoogleSignInAccount(
+      { uid: 'g-pending-student', email: '26vvcecse0015@vvce.ac.in', emailVerified: true },
+      repo
+    );
+    expect(approved.autoApproved).toBe(true);
+    expect(approved.user.accountStatus).toBe('ACTIVE');
+    expect(approved.user.active).toBe(true);
+
+    const disabled = await resolveGoogleSignInAccount(
+      { uid: 'g-disabled-student', email: '26vvcecse0016@vvce.ac.in', emailVerified: true },
+      repo
+    );
+    expect(disabled.autoApproved).toBe(false);
+    expect(disabled.user.accountStatus).toBe('DISABLED');
+    expect(disabled.user.active).toBe(false);
   });
 
   it('queues unknown branch codes and missing department records for admin review with UNASSIGNED role and null PRN', async () => {

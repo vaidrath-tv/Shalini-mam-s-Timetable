@@ -218,6 +218,8 @@ export interface GoogleAccountRepo<TUser extends MinimalUserRecord = MinimalUser
       prn: string | null;
       departmentId: number | null;
       academicYear: string | null;
+      accountStatus: 'ACTIVE' | 'PENDING_APPROVAL';
+      active: boolean;
       preferences: Record<string, unknown>;
     }>
   ) => Promise<TUser>;
@@ -232,8 +234,8 @@ export interface GoogleAccountRepo<TUser extends MinimalUserRecord = MinimalUser
     departmentId: number | null;
     academicYear: string | null;
     passwordHash: null;
-    accountStatus: 'PENDING_APPROVAL';
-    active: false;
+    accountStatus: 'ACTIVE' | 'PENDING_APPROVAL';
+    active: boolean;
     mustResetPassword: false;
     preferences: Record<string, unknown>;
   }) => Promise<TUser>;
@@ -287,7 +289,7 @@ const defaultRepo: GoogleAccountRepo<typeof users.$inferSelect> = {
         departmentId: data.departmentId,
         passwordHash: null,
         accountStatus: data.accountStatus,
-        active: false,
+        active: data.active,
         mustResetPassword: false,
         tokenVersion: 1,
         academicYear: data.academicYear,
@@ -303,6 +305,7 @@ export interface ResolveGoogleAccountResult<TUser extends MinimalUserRecord = Mi
   user: TUser;
   isNew: boolean;
   linkedNow: boolean;
+  autoApproved: boolean;
   needsAdminReview: boolean;
   filledFields: string[];
   suggestion: StudentEmailSuggestion | null;
@@ -313,9 +316,9 @@ export interface ResolveGoogleAccountResult<TUser extends MinimalUserRecord = Mi
  * - Only allows verified @vvce.ac.in institutional emails.
  * - Matches existing account case-insensitively by email OR derived student PRN; never creates duplicates.
  * - Blocks login if the account is already linked to a different Google uid, or if email and PRN match two different records.
- * - Fills ONLY empty fields and NEVER overwrites admin corrections, password, role, or approval status.
- * - Valid student format + known 6-branch code + existing department creates PENDING_APPROVAL student with server-derived PRN/joining year/dept.
- * - Unknown branch codes, missing department rows, or non-student email formats create PENDING_APPROVAL with role UNASSIGNED for admin review.
+ * - Fills ONLY empty fields and NEVER overwrites admin corrections, password, role, or disabled/suspended status.
+ * - Valid student format + known 6-branch code + existing department is auto-approved (ACTIVE, active: true) immediately.
+ * - Unknown branch codes, missing department rows, or non-student email formats remain PENDING_APPROVAL with role UNASSIGNED for admin review.
  */
 export async function resolveGoogleSignInAccount<TUser extends MinimalUserRecord = typeof users.$inferSelect>(
   params: {
@@ -392,10 +395,13 @@ export async function resolveGoogleSignInAccount<TUser extends MinimalUserRecord
       prn: string | null;
       departmentId: number | null;
       academicYear: string | null;
+      accountStatus: 'ACTIVE' | 'PENDING_APPROVAL';
+      active: boolean;
       preferences: Record<string, unknown>;
     }> = {};
     const filledFields: string[] = [];
     let linkedNow = false;
+    let autoApproved = false;
 
     if (!existing.uid) {
       patch.uid = cleanUid;
@@ -415,8 +421,8 @@ export async function resolveGoogleSignInAccount<TUser extends MinimalUserRecord
       existing.preferences && typeof existing.preferences === 'object'
         ? { ...(existing.preferences as Record<string, unknown>) }
         : {};
+    let prefsChanged = false;
     if (parsed.matched && !hasAdminEditLock(existingPrefs)) {
-      let prefsChanged = false;
       if ((!existing.prn || !existing.prn.trim()) && parsed.prn) {
         patch.prn = parsed.prn;
         filledFields.push('prn');
@@ -437,24 +443,52 @@ export async function resolveGoogleSignInAccount<TUser extends MinimalUserRecord
         prefsChanged = true;
         filledFields.push('joiningYear');
       }
-      if (prefsChanged) {
-        patch.preferences = existingPrefs;
-      }
     }
-
-    const updated =
-      Object.keys(patch).length > 0 ? await repo.updateUser(existing.id, patch) : existing;
 
     const existingPending =
       existingPrefs.pendingOnboarding && typeof existingPrefs.pendingOnboarding === 'object'
         ? (existingPrefs.pendingOnboarding as Record<string, unknown>)
         : null;
 
+    // Auto-approve previously pending Google student accounts so students are not stuck behind approval
+    // (never touches DISABLED/SUSPENDED/REJECTED accounts or UNASSIGNED/admin-review accounts).
+    const canAutoApprovePendingStudent =
+      existing.accountStatus === 'PENDING_APPROVAL' &&
+      existing.role === 'STUDENT' &&
+      existingPending?.source === 'GOOGLE_SIGNIN' &&
+      existingPending?.needsAdminReview !== true &&
+      parsed.matched &&
+      Boolean(existing.prn || patch.prn) &&
+      Boolean(existing.departmentId || patch.departmentId);
+
+    if (canAutoApprovePendingStudent) {
+      patch.accountStatus = 'ACTIVE';
+      patch.active = true;
+      existingPrefs.pendingOnboarding = {
+        ...existingPending,
+        needsAdminReview: false,
+        verified: true,
+        approved: true,
+        autoApproved: true,
+        autoApprovedAt: new Date().toISOString(),
+      };
+      prefsChanged = true;
+      autoApproved = true;
+    }
+
+    if (prefsChanged) {
+      patch.preferences = existingPrefs;
+    }
+
+    const updated =
+      Object.keys(patch).length > 0 ? await repo.updateUser(existing.id, patch) : existing;
+
     return {
       user: updated,
       isNew: false,
       linkedNow,
-      needsAdminReview: Boolean(existingPending?.needsAdminReview),
+      autoApproved,
+      needsAdminReview: autoApproved ? false : Boolean(existingPending?.needsAdminReview),
       filledFields,
       suggestion: parsed,
     };
@@ -483,6 +517,7 @@ export async function resolveGoogleSignInAccount<TUser extends MinimalUserRecord
     ? `Department record "${parsed.departmentCode}" not found. Admin review required.`
     : null;
 
+  const nowIso = new Date().toISOString();
   const pendingOnboarding = {
     isStudentPattern: isAutoDerivedStudent,
     needsAdminReview: !isAutoDerivedStudent,
@@ -498,9 +533,11 @@ export async function resolveGoogleSignInAccount<TUser extends MinimalUserRecord
     verified: isAutoDerivedStudent,
     emailDerived: isAutoDerivedStudent,
     adminEdited: false,
-    approved: false,
+    approved: isAutoDerivedStudent,
+    autoApproved: isAutoDerivedStudent,
+    ...(isAutoDerivedStudent ? { autoApprovedAt: nowIso } : {}),
     source: 'GOOGLE_SIGNIN',
-    createdAt: new Date().toISOString(),
+    createdAt: nowIso,
   };
 
   const preferences: Record<string, unknown> = {
@@ -519,8 +556,8 @@ export async function resolveGoogleSignInAccount<TUser extends MinimalUserRecord
     departmentId: isAutoDerivedStudent ? resolvedDeptId : null,
     academicYear: isAutoDerivedStudent ? parsed.academicYear : null,
     passwordHash: null,
-    accountStatus: 'PENDING_APPROVAL',
-    active: false,
+    accountStatus: isAutoDerivedStudent ? 'ACTIVE' : 'PENDING_APPROVAL',
+    active: isAutoDerivedStudent,
     mustResetPassword: false,
     preferences,
   });
@@ -534,6 +571,7 @@ export async function resolveGoogleSignInAccount<TUser extends MinimalUserRecord
     user: created,
     isNew: true,
     linkedNow: true,
+    autoApproved: isAutoDerivedStudent,
     needsAdminReview: !isAutoDerivedStudent,
     filledFields,
     suggestion: parsed,
