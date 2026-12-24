@@ -68,8 +68,14 @@ import {
   clearOfflineCaches,
   readOfflineEvents,
   readOfflineTimetable,
-  setSessionToken,
+  setCsrfToken,
 } from './lib/api';
+import {
+  buildRouteHash,
+  parseRouteHash,
+  resolveAuthorizedRoute,
+  type AppRouteState,
+} from './lib/routeHistory';
 import { checkStrongPassword, generateStrongPassword } from './lib/passwordPolicy';
 import { signOutGoogle } from './lib/firebase';
 import { DEFAULT_VVCE_LOGO, VVCELogo } from './components/VVCELogo';
@@ -159,15 +165,28 @@ export default function App() {
   const isOnline = useOnlineStatus();
 
   const [splashVisible, setSplashVisible] = useState(true);
+  const [authChecked, setAuthChecked] = useState(false);
   const [branding, setBranding] = useState<BrandingConfig>(DEFAULT_BRANDING);
   const [user, setUser] = useState<AuthUser | null>(null);
   const [activeRoleView, setActiveRoleView] = useState<UserRole>('STUDENT');
-  const [activeNav, setActiveNav] = useState<NavSection>('dashboard');
+  const [activeNav, setActiveNav] = useState<NavSection>(() => {
+    const initial = typeof window !== 'undefined' ? parseRouteHash(window.location.hash) : null;
+    return initial?.nav ?? 'dashboard';
+  });
   const [settingsTab, setSettingsTab] = useState<SettingsTab | undefined>(undefined);
   const [autoOpenCreateAccount, setAutoOpenCreateAccount] = useState(false);
   const [prefillRequestType, setPrefillRequestType] = useState<string | null>(null);
-  const [selectedDeptId, setSelectedDeptId] = useState<number | null>(null);
-  const [selectedFacultyId, setSelectedFacultyId] = useState<number | null>(null);
+  const [selectedDeptId, setSelectedDeptId] = useState<number | null>(() => {
+    const initial = typeof window !== 'undefined' ? parseRouteHash(window.location.hash) : null;
+    return initial?.deptId ?? null;
+  });
+  const [selectedFacultyId, setSelectedFacultyId] = useState<number | null>(() => {
+    const initial = typeof window !== 'undefined' ? parseRouteHash(window.location.hash) : null;
+    return initial?.facultyId ?? null;
+  });
+  const initialHashBeforeAuthRef = useRef<string>(
+    typeof window !== 'undefined' ? window.location.hash : ''
+  );
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
 
@@ -204,6 +223,7 @@ export default function App() {
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [dataLoading, setDataLoading] = useState(false);
   const [myStudentsEligible, setMyStudentsEligible] = useState(false);
+  const [myStudentsChecked, setMyStudentsChecked] = useState(false);
 
   // Global Command Palette (Ctrl+K) & header search
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -271,7 +291,7 @@ export default function App() {
     [user]
   );
 
-  // Initial public branding + brief branded splash loader
+  // Initial public branding + HttpOnly cookie session restoration (zero login page flash)
   useEffect(() => {
     let active = true;
     const timer = setTimeout(() => {
@@ -283,6 +303,51 @@ export default function App() {
         if (active && b) setBranding(b);
       })
       .catch(() => {});
+
+    apiFetch<{ user: AuthUser; csrfToken?: string | null }>('/api/auth/me')
+      .then((res) => {
+        if (!active || !res?.user) return;
+        if (res.csrfToken) setCsrfToken(res.csrfToken);
+        setUser(res.user);
+        setActiveRoleView(res.user.role);
+        const savedTheme = res.user.preferences?.theme;
+        if (savedTheme === 'light' || savedTheme === 'dark' || savedTheme === 'system') {
+          setTheme(savedTheme);
+        }
+        const parsed = parseRouteHash(window.location.hash);
+        if (parsed) {
+          setActiveNav(parsed.nav);
+          setSelectedDeptId(parsed.deptId);
+          setSelectedFacultyId(parsed.facultyId);
+        } else {
+          const fallbackNav: NavSection = res.user.role === 'NON_FACULTY' ? 'profile' : 'dashboard';
+          setActiveNav(fallbackNav);
+          setSelectedDeptId(null);
+          setSelectedFacultyId(null);
+          window.history.replaceState(
+            { nav: fallbackNav, deptId: null, facultyId: null },
+            '',
+            buildRouteHash({ nav: fallbackNav, deptId: null, facultyId: null })
+          );
+        }
+      })
+      .catch(() => {
+        if (!active) return;
+        setCsrfToken(null);
+        setUser(null);
+        // Strip any protected hash from URL while signed out (remember it for immediate post-login redirect)
+        if (window.location.hash) {
+          initialHashBeforeAuthRef.current = window.location.hash;
+          window.history.replaceState(
+            { signedOut: true },
+            '',
+            `${window.location.pathname}${window.location.search}`
+          );
+        }
+      })
+      .finally(() => {
+        if (active) setAuthChecked(true);
+      });
 
     return () => {
       active = false;
@@ -334,14 +399,18 @@ export default function App() {
     if (user) {
       refreshWorkspace();
       if (['FACULTY', 'HOD', 'DEAN', 'DEPT_ADMIN', 'COLLEGE_ADMIN', 'SUPER_ADMIN'].includes(user.role)) {
+        setMyStudentsChecked(false);
         apiFetch<{ hasStudents: boolean }>('/api/faculty/my-students/eligibility')
           .then((res) => setMyStudentsEligible(Boolean(res.hasStudents)))
-          .catch(() => setMyStudentsEligible(false));
+          .catch(() => setMyStudentsEligible(false))
+          .finally(() => setMyStudentsChecked(true));
       } else {
         setMyStudentsEligible(false);
+        setMyStudentsChecked(true);
       }
     } else {
       setMyStudentsEligible(false);
+      setMyStudentsChecked(false);
     }
   }, [user, refreshWorkspace]);
 
@@ -376,8 +445,8 @@ export default function App() {
     return () => clearTimeout(t);
   }, [searchQuery, user]);
 
-  const handleAuthenticated = (token: string, authUser: AuthUser) => {
-    setSessionToken(token);
+  const handleAuthenticated = (authUser: AuthUser, csrfToken?: string | null) => {
+    if (csrfToken) setCsrfToken(csrfToken);
     setUser(authUser);
     setActiveRoleView(authUser.role);
     setForceCurPass('');
@@ -392,19 +461,47 @@ export default function App() {
     if (savedTheme === 'light' || savedTheme === 'dark' || savedTheme === 'system') {
       setTheme(savedTheme);
     }
-    setActiveNav(authUser.role === 'NON_FACULTY' ? 'profile' : 'dashboard');
+    const intended = parseRouteHash(initialHashBeforeAuthRef.current || window.location.hash);
+    initialHashBeforeAuthRef.current = '';
+    const fallbackNav: NavSection = authUser.role === 'NON_FACULTY' ? 'profile' : 'dashboard';
+    const nextRoute: AppRouteState = intended
+      ? intended
+      : { nav: fallbackNav, deptId: null, facultyId: null };
+    setActiveNav(nextRoute.nav);
+    setSelectedDeptId(nextRoute.deptId);
+    setSelectedFacultyId(nextRoute.facultyId);
+    window.history.replaceState(nextRoute, '', buildRouteHash(nextRoute));
   };
 
   const handleSignOut = async () => {
-    setSessionToken(null);
+    try {
+      await apiFetch('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // Clear local client state even if server session was already expired
+    }
+    setCsrfToken(null);
     setUser(null);
     setActiveRoleView('STUDENT');
+    setActiveNav('dashboard');
+    setSelectedDeptId(null);
+    setSelectedFacultyId(null);
+    setReference(EMPTY_REFERENCE);
+    setConflicts([]);
+    setCalendarBlocks([]);
+    setCalendarDayOverrides([]);
+    setApprovedBookings([]);
     setAiDrawerOpen(false);
     setMobileMenuOpen(false);
     setEntries([]);
     setEvents([]);
     setNotifications([]);
+    initialHashBeforeAuthRef.current = '';
     clearOfflineCaches();
+    window.history.replaceState(
+      { signedOut: true },
+      '',
+      `${window.location.pathname}${window.location.search}`
+    );
     try {
       await signOutGoogle();
     } catch {
@@ -707,30 +804,72 @@ export default function App() {
     return set;
   }, [navGroups]);
 
+  const syncRouteToHistory = useCallback((route: AppRouteState, mode: 'push' | 'replace' = 'push') => {
+    const targetHash = buildRouteHash(route);
+    if (window.location.hash !== targetHash) {
+      if (mode === 'replace') {
+        window.history.replaceState(route, '', targetHash);
+      } else {
+        window.history.pushState(route, '', targetHash);
+      }
+    }
+  }, []);
+
   // Redirect unauthorized routes (e.g., after role view switch or manual hash change) back to default nav
   useEffect(() => {
     if (!effectiveUser) return;
+    // Wait for async mentor eligibility check before redirecting off #/my_students on refresh
+    if (activeNav === 'my_students' && !myStudentsChecked) return;
     if (!allowedNavIds.has(activeNav)) {
-      setActiveNav(defaultNavForRole);
+      const safeRoute: AppRouteState = { nav: defaultNavForRole, deptId: null, facultyId: null };
+      setActiveNav(safeRoute.nav);
+      setSelectedDeptId(null);
+      setSelectedFacultyId(null);
+      syncRouteToHistory(safeRoute, 'replace');
     }
-  }, [effectiveUser, activeNav, allowedNavIds, defaultNavForRole]);
+  }, [effectiveUser, activeNav, allowedNavIds, defaultNavForRole, myStudentsChecked, syncRouteToHistory]);
 
-  // Guard browser hash navigation so unauthorized hash routes cannot expose restricted views
+  // Handle browser Back/Forward (popstate + hashchange) for both signed-in and signed-out states
   useEffect(() => {
-    if (!effectiveUser) return;
-    const onHashChange = () => {
-      const target = window.location.hash.replace(/^#\/?/, '') as NavSection;
-      if (!target) return;
-      if (allowedNavIds.has(target)) {
-        setActiveNav(target);
-      } else {
-        setActiveNav(defaultNavForRole);
-        window.history.replaceState(null, '', `#${defaultNavForRole}`);
+    const applyCurrentHash = () => {
+      if (!effectiveUser) {
+        if (window.location.hash) {
+          window.history.replaceState(
+            { signedOut: true },
+            '',
+            `${window.location.pathname}${window.location.search}`
+          );
+        }
+        return;
+      }
+
+      const parsed = parseRouteHash(window.location.hash);
+      if (parsed?.nav === 'my_students' && !myStudentsChecked) {
+        setActiveNav('my_students');
+        setSelectedDeptId(null);
+        setSelectedFacultyId(null);
+        return;
+      }
+
+      const resolved = resolveAuthorizedRoute(parsed, allowedNavIds, defaultNavForRole);
+      setActiveNav(resolved.nav);
+      setSelectedDeptId(resolved.deptId);
+      setSelectedFacultyId(resolved.facultyId);
+      setMobileMenuOpen(false);
+
+      const canonicalHash = buildRouteHash(resolved);
+      if (window.location.hash !== canonicalHash) {
+        window.history.replaceState(resolved, '', canonicalHash);
       }
     };
-    window.addEventListener('hashchange', onHashChange);
-    return () => window.removeEventListener('hashchange', onHashChange);
-  }, [effectiveUser, allowedNavIds, defaultNavForRole]);
+
+    window.addEventListener('popstate', applyCurrentHash);
+    window.addEventListener('hashchange', applyCurrentHash);
+    return () => {
+      window.removeEventListener('popstate', applyCurrentHash);
+      window.removeEventListener('hashchange', applyCurrentHash);
+    };
+  }, [effectiveUser, allowedNavIds, defaultNavForRole, myStudentsChecked]);
 
   const activeNavTitle = useMemo(() => {
     for (const g of navGroups) {
@@ -741,13 +880,48 @@ export default function App() {
   }, [navGroups, activeNav, isNonFaculty]);
 
   const navigateTo = useCallback(
-    (sec: NavSection) => {
-      const safeTarget = allowedNavIds.has(sec) ? sec : defaultNavForRole;
-      setActiveNav(safeTarget);
+    (sec: NavSection, opts?: { deptId?: number | null; facultyId?: number | null; replace?: boolean }) => {
+      const safeRoute = resolveAuthorizedRoute(
+        {
+          nav: sec,
+          deptId: opts?.deptId ?? null,
+          facultyId: opts?.facultyId ?? null,
+        },
+        allowedNavIds,
+        defaultNavForRole
+      );
+      setActiveNav(safeRoute.nav);
+      setSelectedDeptId(safeRoute.deptId);
+      setSelectedFacultyId(safeRoute.facultyId);
       setMobileMenuOpen(false);
+      syncRouteToHistory(safeRoute, opts?.replace ? 'replace' : 'push');
       window.scrollTo({ top: 0, behavior: 'smooth' });
     },
-    [allowedNavIds, defaultNavForRole]
+    [allowedNavIds, defaultNavForRole, syncRouteToHistory]
+  );
+
+  const handleDepartmentChange = useCallback(
+    (deptId: number | null) => {
+      const route: AppRouteState = { nav: 'academics', deptId, facultyId: null };
+      setSelectedDeptId(deptId);
+      setSelectedFacultyId(null);
+      syncRouteToHistory(route, 'push');
+    },
+    [syncRouteToHistory]
+  );
+
+  const handleFacultyChange = useCallback(
+    (facultyId: number | null) => {
+      const navForFaculty: NavSection = activeNav === 'faculty' ? 'faculty' : 'academics';
+      const route: AppRouteState = {
+        nav: navForFaculty,
+        deptId: navForFaculty === 'academics' ? selectedDeptId : null,
+        facultyId,
+      };
+      setSelectedFacultyId(facultyId);
+      syncRouteToHistory(route, 'push');
+    },
+    [activeNav, selectedDeptId, syncRouteToHistory]
   );
 
   const forcePassStrength = checkStrongPassword(forceNewPass);
@@ -773,7 +947,7 @@ export default function App() {
     }
     setForcePassSaving(true);
     try {
-      const res = await apiFetch<{ updated: boolean; token?: string; user?: AuthUser }>(
+      const res = await apiFetch<{ updated: boolean; csrfToken?: string | null; user?: AuthUser }>(
         '/api/auth/change-password',
         {
           method: 'POST',
@@ -784,8 +958,8 @@ export default function App() {
           }),
         }
       );
-      if (res.token) {
-        setSessionToken(res.token);
+      if (res.csrfToken) {
+        setCsrfToken(res.csrfToken);
       }
       setUser((prev) => (res.user ? res.user : prev ? { ...prev, mustResetPassword: false } : prev));
       setForceCurPass('');
@@ -807,12 +981,17 @@ export default function App() {
   }, [isAdmin, navigateTo]);
 
   const handleRoleViewSwitch = (nextRole: UserRole) => {
+    const nextDefault: NavSection = nextRole === 'NON_FACULTY' ? 'profile' : 'dashboard';
+    const nextRoute: AppRouteState = { nav: nextDefault, deptId: null, facultyId: null };
     setActiveRoleView(nextRole);
-    setActiveNav('dashboard');
+    setActiveNav(nextDefault);
+    setSelectedDeptId(null);
+    setSelectedFacultyId(null);
     setMobileMenuOpen(false);
+    syncRouteToHistory(nextRoute, 'push');
   };
 
-  if (splashVisible) {
+  if (splashVisible || !authChecked) {
     return <SplashLoader logoUrl={branding.logoUrl} productName={branding.productName} />;
   }
 
@@ -1163,13 +1342,10 @@ export default function App() {
                     onRefresh={refreshWorkspace}
                     onNavigate={navigateTo}
                     onOpenDepartment={(deptId) => {
-                      setSelectedFacultyId(null);
-                      setSelectedDeptId(deptId);
-                      navigateTo('academics');
+                      navigateTo('academics', { deptId, facultyId: null });
                     }}
                     onOpenFaculty={(fid) => {
-                      setSelectedFacultyId(fid);
-                      navigateTo('academics');
+                      navigateTo('academics', { deptId: null, facultyId: fid });
                     }}
                   />
                 )}
@@ -1187,13 +1363,10 @@ export default function App() {
                     onRefresh={refreshWorkspace}
                     onNavigate={navigateTo}
                     onOpenDepartment={(deptId) => {
-                      setSelectedFacultyId(null);
-                      setSelectedDeptId(deptId);
-                      navigateTo('academics');
+                      navigateTo('academics', { deptId, facultyId: null });
                     }}
                     onOpenFaculty={(fid) => {
-                      setSelectedFacultyId(fid);
-                      navigateTo('academics');
+                      navigateTo('academics', { deptId: null, facultyId: fid });
                     }}
                   />
                 )}
@@ -1336,9 +1509,12 @@ export default function App() {
                     onNavigate={navigateTo}
                     initialDepartmentId={selectedDeptId}
                     initialFacultyId={selectedFacultyId}
+                    onDepartmentChange={handleDepartmentChange}
+                    onFacultyChange={handleFacultyChange}
                     onClearSelection={() => {
                       setSelectedDeptId(null);
                       setSelectedFacultyId(null);
+                      syncRouteToHistory({ nav: activeNav, deptId: null, facultyId: null }, 'push');
                     }}
                   />
                 )}

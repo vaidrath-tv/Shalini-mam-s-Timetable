@@ -46,7 +46,7 @@ import type {
   UserProfileDetails,
   UserRole,
 } from '../types';
-import { apiFetch, setSessionToken } from '../lib/api';
+import { apiFetch, setCsrfToken } from '../lib/api';
 import { checkStrongPassword, generateStrongPassword } from '../lib/passwordPolicy';
 import { VVCELogo } from './VVCELogo';
 
@@ -614,15 +614,15 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     try {
       const res = await apiFetch<{
         updated: boolean;
-        token?: string;
+        csrfToken?: string | null;
         user: AuthUser;
         emailedGeneratedPassword?: boolean;
       }>('/api/auth/change-password', {
         method: 'POST',
         body: JSON.stringify({ currentPassword, newPassword, wasGenerated }),
       });
-      if (res.token) {
-        setSessionToken(res.token);
+      if (res.csrfToken) {
+        setCsrfToken(res.csrfToken);
       }
       onUserUpdated(res.user);
       setCurrentPassword('');

@@ -36,7 +36,7 @@ import type {
   RoomBookingItem,
   TimetableEntry,
 } from '../types';
-import { apiFetch, getSessionToken } from '../lib/api';
+import { apiFetch, apiFetchRaw } from '../lib/api';
 import { can } from '../lib/permissions';
 import { PersonalCalendarView } from './PersonalCalendarView';
 import { SaturdayPlannerModule } from './SaturdayPlannerModule';
@@ -186,10 +186,7 @@ export const EventsAndCalendar: React.FC<EventsAndCalendarProps> = ({
       const qs = new URLSearchParams({ format, academicYear: calExportYear || '2026-27' });
       if (calExportSem) qs.set('semester', calExportSem);
       if (isAdmin && calExportDeptId) qs.set('departmentId', calExportDeptId);
-      const token = getSessionToken();
-      const resp = await fetch(`/api/calendar/export?${qs.toString()}`, {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-      });
+      const resp = await apiFetchRaw(`/api/calendar/export?${qs.toString()}`);
       if (!resp.ok) {
         const body = await resp.json().catch(() => ({}));
         throw new Error((body as { error?: string }).error || 'Unable to download academic calendar.');
@@ -483,10 +480,7 @@ export const EventsAndCalendar: React.FC<EventsAndCalendarProps> = ({
   const handleDownloadAttachment = async (att: EventAttachmentMeta) => {
     setError(null);
     try {
-      const token = getSessionToken();
-      const res = await fetch(`/api/events/${att.eventId}/attachments/${att.attachmentUid}`, {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-      });
+      const res = await apiFetchRaw(`/api/events/${att.eventId}/attachments/${att.attachmentUid}`);
       if (!res.ok) throw new Error('Unable to download attachment.');
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);

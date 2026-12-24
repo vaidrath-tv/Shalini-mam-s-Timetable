@@ -1,29 +1,54 @@
-// Strict in-memory auth token storage (never localStorage/sessionStorage for security)
-let memorySessionToken: string | null = null;
+// Strict cookie-based auth: session token lives ONLY in an HttpOnly server-set cookie.
+// Never store session tokens in localStorage, sessionStorage, or JS memory.
+let memoryCsrfToken: string | null = null;
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+const CSRF_COOKIE_NAME = 'vvce_csrf';
 
-export function setSessionToken(token: string | null) {
-  memorySessionToken = token;
+function readCookieValue(name: string): string | null {
+  if (typeof document === 'undefined' || typeof document.cookie !== 'string') return null;
+  for (const part of document.cookie.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === name) {
+      const raw = part.slice(idx + 1).trim();
+      try {
+        return decodeURIComponent(raw);
+      } catch {
+        return raw;
+      }
+    }
+  }
+  return null;
 }
 
-export function getSessionToken(): string | null {
-  return memorySessionToken;
+export function setCsrfToken(token: string | null) {
+  memoryCsrfToken = token;
+}
+
+export function getCsrfToken(): string | null {
+  return readCookieValue(CSRF_COOKIE_NAME) || memoryCsrfToken;
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 
-export async function apiFetch<T = unknown>(
+export async function apiFetchRaw(
   path: string,
   options: RequestInit = {}
-): Promise<T> {
-  const { headers: customHeaders, signal: externalSignal, ...rest } = options;
+): Promise<Response> {
+  const { headers: customHeaders, signal: externalSignal, credentials: _ignoredCreds, ...rest } = options;
+  const method = String(rest.method || 'GET').toUpperCase();
   const isFormData = typeof FormData !== 'undefined' && rest.body instanceof FormData;
   const headers: Record<string, string> = {
-    ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
+    ...(isFormData ? {} : rest.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
     ...((customHeaders as Record<string, string>) || {}),
   };
 
-  if (memorySessionToken) {
-    headers.Authorization = `Bearer ${memorySessionToken}`;
+  if (!SAFE_METHODS.has(method)) {
+    const csrf = getCsrfToken();
+    if (csrf && !headers['X-CSRF-Token'] && !headers['x-csrf-token']) {
+      headers['X-CSRF-Token'] = csrf;
+    }
   }
 
   const controller = new AbortController();
@@ -42,10 +67,10 @@ export async function apiFetch<T = unknown>(
     }
   }
 
-  let res: Response;
   try {
-    res = await fetch(path, {
+    return await fetch(path, {
       ...rest,
+      credentials: 'same-origin',
       headers,
       signal: controller.signal,
     });
@@ -64,6 +89,13 @@ export async function apiFetch<T = unknown>(
       externalSignal.removeEventListener('abort', onExternalAbort);
     }
   }
+}
+
+export async function apiFetch<T = unknown>(
+  path: string,
+  options: RequestInit = {}
+): Promise<T> {
+  const res = await apiFetchRaw(path, options);
 
   if (res.headers.get('content-type')?.includes('text/calendar')) {
     return (await res.text()) as unknown as T;
@@ -72,6 +104,14 @@ export async function apiFetch<T = unknown>(
   const contentType = res.headers.get('content-type') || '';
   const isJson = contentType.includes('application/json');
   const data = await res.json().catch(() => ({}));
+
+  if (res.ok && data && typeof data === 'object' && 'csrfToken' in data) {
+    const incomingCsrf = (data as { csrfToken?: unknown }).csrfToken;
+    if (typeof incomingCsrf === 'string' && incomingCsrf.trim()) {
+      setCsrfToken(incomingCsrf.trim());
+    }
+  }
+
   if (!res.ok) {
     const apiError = (data as { error?: string }).error;
     if (!apiError && res.status === 404 && !isJson && path.startsWith('/api/')) {

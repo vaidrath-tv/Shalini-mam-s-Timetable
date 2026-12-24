@@ -15,7 +15,7 @@ import type {
   TimetableExportFormat,
   TimetableExportScope,
 } from '../types';
-import { apiFetch, getSessionToken } from '../lib/api';
+import { apiFetch, apiFetchRaw } from '../lib/api';
 import { useToast } from './MotionPrimitives';
 
 interface TimetableDownloadModalProps {
@@ -240,13 +240,8 @@ export const TimetableDownloadModal: React.FC<TimetableDownloadModalProps> = ({
       if (dateFrom) payload.dateFrom = dateFrom;
       if (dateTo) payload.dateTo = dateTo;
 
-      const token = getSessionToken();
-      const res = await fetch('/api/timetable/export', {
+      const res = await apiFetchRaw('/api/timetable/export', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
         body: JSON.stringify(payload),
       });
 

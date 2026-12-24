@@ -21,7 +21,7 @@ import { EASE_OUT_EXPO } from './MotionPrimitives';
 
 interface LoginViewProps {
   branding: BrandingConfig;
-  onAuthenticated: (token: string, user: AuthUser) => void;
+  onAuthenticated: (user: AuthUser, csrfToken?: string | null) => void;
 }
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -149,7 +149,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ branding, onAuthenticated 
 
     setLoading(true);
     try {
-      const data = await apiFetch<{ token: string; user: AuthUser }>('/api/auth/login', {
+      const data = await apiFetch<{ user: AuthUser; csrfToken?: string | null }>('/api/auth/login', {
         method: 'POST',
         body: JSON.stringify({
           identifier: validated.value,
@@ -158,7 +158,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ branding, onAuthenticated 
           rememberSession,
         }),
       });
-      onAuthenticated(data.token, data.user);
+      onAuthenticated(data.user, data.csrfToken);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Sign-in failed. Verify your credentials and try again.');
     } finally {
@@ -176,11 +176,11 @@ export const LoginView: React.FC<LoginViewProps> = ({ branding, onAuthenticated 
     setGoogleLoading(true);
     try {
       const { idToken } = await signInWithGoogleIdentity();
-      const data = await apiFetch<{ token: string; user: AuthUser }>('/api/auth/google', {
+      const data = await apiFetch<{ user: AuthUser; csrfToken?: string | null }>('/api/auth/google', {
         method: 'POST',
-        body: JSON.stringify({ idToken, portal: selectedPortal }),
+        body: JSON.stringify({ idToken, portal: selectedPortal, rememberSession }),
       });
-      onAuthenticated(data.token, data.user);
+      onAuthenticated(data.user, data.csrfToken);
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : '';
       if (rawMsg.includes('popup-closed-by-user')) {

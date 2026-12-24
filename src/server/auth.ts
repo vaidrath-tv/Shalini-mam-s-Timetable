@@ -173,7 +173,11 @@ function resolveAadhaarPepper(): string {
 
 const SIGNING_KEY = resolveSessionSecret();
 const AADHAAR_PEPPER = resolveAadhaarPepper();
-const TOKEN_TTL_MS = 1000 * 60 * 60 * 12; // 12 hours
+export const SESSION_COOKIE_NAME = 'vvce_session';
+export const CSRF_COOKIE_NAME = 'vvce_csrf';
+export const SESSION_TOKEN_TTL_MS = 1000 * 60 * 60 * 12; // 12 hours (browser session cookie when unchecked)
+export const REMEMBER_TOKEN_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days (limited expiry when checked)
+const SAFE_HTTP_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
 export interface AuthenticatedUser {
   id: number;
@@ -209,6 +213,9 @@ export interface AuthenticatedUser {
 
 export interface AuthRequest extends Request {
   authUser?: AuthenticatedUser;
+  authTokenSource?: 'bearer' | 'cookie';
+  authSessionToken?: string;
+  authRememberSession?: boolean;
 }
 
 export function normalizeAadhaar(input: string | null | undefined): string | null {
@@ -265,15 +272,23 @@ interface TokenPayload {
   userId: number;
   role: UserRole;
   tv?: number;
+  rem?: boolean;
   exp: number;
 }
 
-export function issueSessionToken(userId: number, role: UserRole, tokenVersion = 1): string {
+export function issueSessionToken(
+  userId: number,
+  role: UserRole,
+  tokenVersion = 1,
+  rememberSession = false
+): string {
+  const ttlMs = rememberSession ? REMEMBER_TOKEN_TTL_MS : SESSION_TOKEN_TTL_MS;
   const payload: TokenPayload = {
     userId,
     role,
     tv: tokenVersion,
-    exp: Date.now() + TOKEN_TTL_MS,
+    rem: Boolean(rememberSession),
+    exp: Date.now() + ttlMs,
   };
   const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const sig = crypto.createHmac('sha256', SIGNING_KEY).update(encoded).digest('base64url');
@@ -299,6 +314,114 @@ export function verifySessionToken(token: string): TokenPayload | null {
   } catch {
     return null;
   }
+}
+
+export function parseCookieHeader(header: string | undefined): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!header || typeof header !== 'string') return result;
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const name = part.slice(0, idx).trim();
+    const rawVal = part.slice(idx + 1).trim();
+    if (!name) continue;
+    try {
+      result[name] = decodeURIComponent(rawVal);
+    } catch {
+      result[name] = rawVal;
+    }
+  }
+  return result;
+}
+
+export function isSecureRequest(req: Request): boolean {
+  if (process.env.NODE_ENV === 'production') return true;
+  if (req.secure) return true;
+  const forwardedProto = req.headers['x-forwarded-proto'];
+  if (typeof forwardedProto === 'string') {
+    const first = forwardedProto.split(',')[0].trim().toLowerCase();
+    if (first === 'https') return true;
+  }
+  return false;
+}
+
+export function deriveCsrfToken(sessionToken: string): string {
+  return crypto
+    .createHmac('sha256', SIGNING_KEY)
+    .update(`vvce-csrf-v1:${sessionToken}`)
+    .digest('base64url');
+}
+
+function timingSafeEqualStrings(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+export function verifyCsrfForRequest(req: Request, sessionToken: string): boolean {
+  const headerRaw = req.headers['x-csrf-token'];
+  const headerToken = typeof headerRaw === 'string' ? headerRaw.trim() : '';
+  const cookies = parseCookieHeader(req.headers.cookie);
+  const cookieToken = cookies[CSRF_COOKIE_NAME] || '';
+  if (!headerToken || !cookieToken) return false;
+  const expected = deriveCsrfToken(sessionToken);
+  return timingSafeEqualStrings(headerToken, expected) && timingSafeEqualStrings(cookieToken, expected);
+}
+
+export function setAuthCookies(
+  res: Response,
+  req: Request,
+  sessionToken: string,
+  rememberSession: boolean
+): string {
+  const secure = isSecureRequest(req);
+  const csrfToken = deriveCsrfToken(sessionToken);
+  const common = {
+    sameSite: 'lax' as const,
+    secure,
+    path: '/',
+    ...(rememberSession ? { maxAge: REMEMBER_TOKEN_TTL_MS } : {}),
+  };
+  res.cookie(SESSION_COOKIE_NAME, sessionToken, {
+    ...common,
+    httpOnly: true,
+  });
+  res.cookie(CSRF_COOKIE_NAME, csrfToken, {
+    ...common,
+    httpOnly: false,
+  });
+  return csrfToken;
+}
+
+export function clearAuthCookies(res: Response, req: Request): void {
+  const secure = isSecureRequest(req);
+  res.clearCookie(SESSION_COOKIE_NAME, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure,
+    path: '/',
+  });
+  res.clearCookie(CSRF_COOKIE_NAME, {
+    httpOnly: false,
+    sameSite: 'lax',
+    secure,
+    path: '/',
+  });
+}
+
+export function extractRequestToken(req: Request): { token: string | null; source: 'bearer' | 'cookie' | null } {
+  const header = req.headers.authorization;
+  if (header && header.startsWith('Bearer ')) {
+    const token = header.slice(7).trim();
+    if (token) return { token, source: 'bearer' };
+  }
+  const cookies = parseCookieHeader(req.headers.cookie);
+  const cookieToken = cookies[SESSION_COOKIE_NAME];
+  if (cookieToken) {
+    return { token: cookieToken, source: 'cookie' };
+  }
+  return { token: null, source: null };
 }
 
 // DB-backed sliding/fixed window rate limiter with in-memory fallback (works across restarts & multiple instances)
@@ -432,13 +555,18 @@ export function toAuthenticatedUser(row: typeof users.$inferSelect): Authenticat
 }
 
 export async function requireAuth(req: AuthRequest, res: Response, next: NextFunction) {
-  const header = req.headers.authorization;
-  if (!header || !header.startsWith('Bearer ')) {
+  const { token, source } = extractRequestToken(req);
+  if (!token || !source) {
     return res.status(401).json({ error: 'Authentication required. Please sign in.' });
   }
-  const token = header.slice(7).trim();
-  if (!token) {
-    return res.status(401).json({ error: 'Missing authentication token.' });
+
+  // Enforce session-bound CSRF double-submit protection for cookie-authenticated mutations
+  if (source === 'cookie' && !SAFE_HTTP_METHODS.has(req.method.toUpperCase())) {
+    if (!verifyCsrfForRequest(req, token)) {
+      return res.status(403).json({
+        error: 'Invalid or missing security token. Please refresh the page and try again.',
+      });
+    }
   }
 
   // 1. Check SmartCampus signed session token first
@@ -448,17 +576,22 @@ export async function requireAuth(req: AuthRequest, res: Response, next: NextFun
       const rows = await db.select().from(users).where(eq(users.id, sessionPayload.userId)).limit(1);
       const user = rows[0];
       if (!user || !user.active || (user.accountStatus && user.accountStatus !== 'ACTIVE')) {
+        if (source === 'cookie') clearAuthCookies(res, req);
         return res.status(401).json({
           error: 'This account has been disabled or deactivated. Your session has been terminated.',
         });
       }
       const currentTv = user.tokenVersion ?? 1;
       if (typeof sessionPayload.tv === 'number' && sessionPayload.tv !== currentTv) {
+        if (source === 'cookie') clearAuthCookies(res, req);
         return res.status(401).json({
           error: 'Your session has been revoked. Please sign in again.',
         });
       }
       req.authUser = toAuthenticatedUser(user);
+      req.authTokenSource = source;
+      req.authSessionToken = token;
+      req.authRememberSession = Boolean(sessionPayload.rem);
       return next();
     } catch (err) {
       console.error('Session user lookup error:', err);
@@ -466,18 +599,24 @@ export async function requireAuth(req: AuthRequest, res: Response, next: NextFun
     }
   }
 
-  // 2. Fallback: verify Firebase ID Token directly
-  try {
-    const decoded = await adminAuth.verifyIdToken(token);
-    const rows = await db.select().from(users).where(eq(users.uid, decoded.uid)).limit(1);
-    if (rows[0] && rows[0].active && (!rows[0].accountStatus || rows[0].accountStatus === 'ACTIVE')) {
-      req.authUser = toAuthenticatedUser(rows[0]);
-      return next();
+  // 2. Fallback: verify Firebase ID Token directly (Bearer header only)
+  if (source === 'bearer') {
+    try {
+      const decoded = await adminAuth.verifyIdToken(token);
+      const rows = await db.select().from(users).where(eq(users.uid, decoded.uid)).limit(1);
+      if (rows[0] && rows[0].active && (!rows[0].accountStatus || rows[0].accountStatus === 'ACTIVE')) {
+        req.authUser = toAuthenticatedUser(rows[0]);
+        req.authTokenSource = 'bearer';
+        return next();
+      }
+      return res.status(401).json({ error: 'Authenticated Google account is inactive or not yet linked.' });
+    } catch {
+      return res.status(401).json({ error: 'Invalid or expired session token. Please sign in again.' });
     }
-    return res.status(401).json({ error: 'Authenticated Google account is inactive or not yet linked.' });
-  } catch {
-    return res.status(401).json({ error: 'Invalid or expired session token. Please sign in again.' });
   }
+
+  if (source === 'cookie') clearAuthCookies(res, req);
+  return res.status(401).json({ error: 'Invalid or expired session token. Please sign in again.' });
 }
 
 export function requireRoles(...allowed: UserRole[]) {

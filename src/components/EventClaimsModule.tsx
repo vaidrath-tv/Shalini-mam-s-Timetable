@@ -14,7 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import type { AuthUser, ClaimDocumentMeta, EventParticipationClaim, ReferenceData } from '../types';
-import { apiFetch, getSessionToken } from '../lib/api';
+import { apiFetch, apiFetchRaw } from '../lib/api';
 import { can } from '../lib/permissions';
 
 interface EventClaimsModuleProps {
@@ -220,10 +220,7 @@ export const EventClaimsModule: React.FC<EventClaimsModuleProps> = ({ user, refe
   const handleOpenSecureDocument = async (claimId: number, doc: ClaimDocumentMeta) => {
     setError(null);
     try {
-      const token = getSessionToken();
-      const res = await fetch(`/api/event-claims/${claimId}/documents/${encodeURIComponent(doc.id)}`, {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-      });
+      const res = await apiFetchRaw(`/api/event-claims/${claimId}/documents/${encodeURIComponent(doc.id)}`);
       if (!res.ok) {
         const errBody = await res.json().catch(() => ({}));
         throw new Error((errBody as { error?: string }).error || 'Unable to access document.');

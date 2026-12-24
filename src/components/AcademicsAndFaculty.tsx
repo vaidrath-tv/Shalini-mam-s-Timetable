@@ -52,6 +52,8 @@ interface AcademicsAndFacultyProps {
   onNavigate?: (sec: NavSection) => void;
   initialDepartmentId?: number | null;
   initialFacultyId?: number | null;
+  onDepartmentChange?: (deptId: number | null) => void;
+  onFacultyChange?: (facultyId: number | null) => void;
   onClearSelection?: () => void;
 }
 
@@ -128,6 +130,8 @@ export const AcademicsAndFaculty: React.FC<AcademicsAndFacultyProps> = ({
   onNavigate,
   initialDepartmentId = null,
   initialFacultyId = null,
+  onDepartmentChange,
+  onFacultyChange,
   onClearSelection,
 }) => {
   const isAdmin = ['SUPER_ADMIN', 'COLLEGE_ADMIN', 'DEAN', 'DEPT_ADMIN', 'HOD'].includes(user.role);
@@ -139,15 +143,11 @@ export const AcademicsAndFaculty: React.FC<AcademicsAndFacultyProps> = ({
   const [labBatchSectionId, setLabBatchSectionId] = useState<number | null>(null);
 
   useEffect(() => {
-    if (initialDepartmentId !== undefined && initialDepartmentId !== null) {
-      setSelectedDeptId(initialDepartmentId);
-    }
+    setSelectedDeptId(initialDepartmentId ?? null);
   }, [initialDepartmentId]);
 
   useEffect(() => {
-    if (initialFacultyId !== undefined && initialFacultyId !== null) {
-      setSelectedFacultyId(initialFacultyId);
-    }
+    setSelectedFacultyId(initialFacultyId ?? null);
   }, [initialFacultyId]);
 
   const [workload, setWorkload] = useState<WorkloadRow[]>([]);
@@ -688,7 +688,11 @@ export const AcademicsAndFaculty: React.FC<AcademicsAndFacultyProps> = ({
         reference={reference}
         onBack={() => {
           setSelectedFacultyId(null);
-          if (selectedDeptId === null) onClearSelection?.();
+          if (onFacultyChange) {
+            onFacultyChange(null);
+          } else if (selectedDeptId === null) {
+            onClearSelection?.();
+          }
         }}
         onRefreshWorkspace={onRefresh}
         onNavigateDoubts={() => onNavigate?.('doubts')}
@@ -705,9 +709,16 @@ export const AcademicsAndFaculty: React.FC<AcademicsAndFacultyProps> = ({
         reference={reference}
         onBack={() => {
           setSelectedDeptId(null);
-          onClearSelection?.();
+          if (onDepartmentChange) {
+            onDepartmentChange(null);
+          } else {
+            onClearSelection?.();
+          }
         }}
-        onSelectFaculty={(fid) => setSelectedFacultyId(fid)}
+        onSelectFaculty={(fid) => {
+          setSelectedFacultyId(fid);
+          onFacultyChange?.(fid);
+        }}
         onRefreshWorkspace={onRefresh}
       />
     );
@@ -948,7 +959,10 @@ export const AcademicsAndFaculty: React.FC<AcademicsAndFacultyProps> = ({
                     <div className="flex items-center gap-2 flex-wrap">
                       <button
                         type="button"
-                        onClick={() => setSelectedFacultyId(w.facultyId)}
+                        onClick={() => {
+                          setSelectedFacultyId(w.facultyId);
+                          onFacultyChange?.(w.facultyId);
+                        }}
                         className="font-semibold text-slate-900 dark:text-white hover:text-[#0F294A] dark:hover:text-amber-400 hover:underline text-left cursor-pointer"
                       >
                         {w.fullName}
@@ -2098,7 +2112,10 @@ export const AcademicsAndFaculty: React.FC<AcademicsAndFacultyProps> = ({
               <button
                 key={d.id}
                 type="button"
-                onClick={() => setSelectedDeptId(d.id)}
+                onClick={() => {
+                  setSelectedDeptId(d.id);
+                  onDepartmentChange?.(d.id);
+                }}
                 className="group text-left bg-white dark:bg-[#111C2E] rounded-xl border border-slate-200 dark:border-slate-800 hover:border-[#0F294A] dark:hover:border-amber-500 p-5 flex flex-col justify-between gap-4 transition-colors cursor-pointer"
               >
                 <div className="space-y-2.5 w-full">

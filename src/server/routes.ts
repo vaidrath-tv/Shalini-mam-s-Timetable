@@ -62,6 +62,9 @@ import {
   STAFF_ROLES,
   TOP_ADMIN_ROLES,
   authRateLimiter,
+  clearAuthCookies,
+  deriveCsrfToken,
+  extractRequestToken,
   generateSecureTempPassword,
   hashPassword,
   isAllowedCollegeEmail,
@@ -73,9 +76,12 @@ import {
   normalizeLoginIdentifier,
   requireAuth,
   requireRoles,
+  setAuthCookies,
   toAuthenticatedUser,
   validateStrongPassword,
+  verifyCsrfForRequest,
   verifyPassword,
+  verifySessionToken,
   type AccountStatus,
   type AuthenticatedUser,
   type AuthRequest,
@@ -502,9 +508,12 @@ router.post('/auth/login', authRateLimiter(40, 15 * 60 * 1000), async (req, res:
 
     const finalRow = freshUser || { ...user, lastLoginAt: now };
     const authUser = toAuthenticatedUser(finalRow);
-    const token = issueSessionToken(authUser.id, authUser.role, finalRow.tokenVersion ?? 1);
+    const rememberSession = req.body?.rememberSession === true;
+    const token = issueSessionToken(authUser.id, authUser.role, finalRow.tokenVersion ?? 1, rememberSession);
+    const csrfToken = setAuthCookies(res, req, token, rememberSession);
 
-    res.json({ token, user: authUser });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ user: authUser, csrfToken });
   } catch (err) {
     console.error('Login error:', err);
     res.status(500).json({ error: 'Internal server error. Unable to complete sign-in right now.' });
@@ -586,12 +595,52 @@ router.post('/auth/google', authRateLimiter(25, 15 * 60 * 1000), async (req, res
       .where(eq(users.id, synced.id));
 
     const authUser = toAuthenticatedUser(synced);
-    const token = issueSessionToken(authUser.id, authUser.role, synced.tokenVersion ?? 1);
+    const rememberSession = req.body?.rememberSession === true;
+    const token = issueSessionToken(authUser.id, authUser.role, synced.tokenVersion ?? 1, rememberSession);
+    const csrfToken = setAuthCookies(res, req, token, rememberSession);
 
-    res.json({ token, user: authUser });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ user: authUser, csrfToken });
   } catch (err) {
     console.error('Google auth verification error:', err);
     res.status(401).json({ error: 'Invalid credentials. Could not verify Google Sign-In token.' });
+  }
+});
+
+router.post('/auth/logout', async (req: AuthRequest, res: Response) => {
+  try {
+    const { token, source } = extractRequestToken(req);
+    if (token && source) {
+      const payload = verifySessionToken(token);
+      if (source === 'cookie' && payload) {
+        if (!verifyCsrfForRequest(req, token)) {
+          return res.status(403).json({
+            error: 'Invalid or missing security token. Please refresh the page and try again.',
+          });
+        }
+      }
+      if (payload?.userId) {
+        const [row] = await db
+          .select({ id: users.id, tokenVersion: users.tokenVersion })
+          .from(users)
+          .where(eq(users.id, payload.userId))
+          .limit(1);
+        if (row && (payload.tv === undefined || payload.tv === (row.tokenVersion ?? 1))) {
+          await db
+            .update(users)
+            .set({ tokenVersion: (row.tokenVersion ?? 1) + 1 })
+            .where(eq(users.id, row.id));
+        }
+      }
+    }
+    clearAuthCookies(res, req);
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({ signedOut: true });
+  } catch (err) {
+    console.error('Logout error:', err);
+    clearAuthCookies(res, req);
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({ signedOut: true });
   }
 });
 
@@ -786,8 +835,12 @@ router.post('/auth/change-password', requireAuth, authRateLimiter(15, 15 * 60 * 
     });
 
     const authUser = toAuthenticatedUser(updated);
-    const token = issueSessionToken(authUser.id, authUser.role, nextTokenVersion);
-    res.json({ updated: true, token, user: authUser, emailedGeneratedPassword });
+    const rememberSession = Boolean(req.authRememberSession);
+    const token = issueSessionToken(authUser.id, authUser.role, nextTokenVersion, rememberSession);
+    const csrfToken = setAuthCookies(res, req, token, rememberSession);
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ updated: true, user: authUser, csrfToken, emailedGeneratedPassword });
   } catch (err) {
     console.error('Change password error:', err);
     res.status(500).json({ error: 'Unable to update password right now.' });
@@ -888,8 +941,15 @@ router.get('/auth/me', requireAuth, async (req: AuthRequest, res: Response) => {
       : [];
     const [fac] = await db.select().from(facultyProfiles).where(eq(facultyProfiles.userId, u.id)).limit(1);
 
+    const csrfToken =
+      req.authTokenSource === 'cookie' && req.authSessionToken
+        ? deriveCsrfToken(req.authSessionToken)
+        : null;
+
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
       user: u,
+      csrfToken,
       department: dept || null,
       section: sec || null,
       facultyProfile: fac || null,

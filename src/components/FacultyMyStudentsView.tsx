@@ -14,7 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import type { AuthUser, MyStudentRow, StudentIssueItem, StudentIssueUpdateItem } from '../types';
-import { apiFetch, getSessionToken } from '../lib/api';
+import { apiFetch, apiFetchRaw } from '../lib/api';
 import { LabBatchAssignmentModal } from './LabBatchAssignmentModal';
 
 interface FacultyMyStudentsViewProps {
@@ -181,10 +181,7 @@ export const FacultyMyStudentsView: React.FC<FacultyMyStudentsViewProps> = ({ us
 
   const handleExport = async (format: 'csv' | 'pdf') => {
     try {
-      const token = getSessionToken();
-      const res = await fetch(`/api/faculty/my-students/export?format=${format}&tab=${tab}`, {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-      });
+      const res = await apiFetchRaw(`/api/faculty/my-students/export?format=${format}&tab=${tab}`);
       if (!res.ok) throw new Error('Export failed.');
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
