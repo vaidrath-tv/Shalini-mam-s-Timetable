@@ -366,27 +366,36 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const isAccountActive = (user.accountStatus || 'ACTIVE') === 'ACTIVE';
 
   const completionStats = useMemo(() => {
-    if (isPrincipal && profile) {
+    if (isPrincipal) {
       const checks: Array<{ label: string; filled: boolean; tab: ProfileTab }> = [
-        { label: 'Full Name', filled: Boolean(profile.fullName?.trim()), tab: 'PERSONAL' },
-        { label: 'Profile Photo', filled: Boolean(profile.profilePhotoData?.trim()), tab: 'PERSONAL' },
-        { label: 'Date of Birth', filled: Boolean(profile.dob?.trim()), tab: 'PERSONAL' },
-        { label: 'Gender', filled: Boolean(profile.gender?.trim()), tab: 'PERSONAL' },
-        { label: "Father's Name", filled: Boolean(profile.fatherName?.trim()), tab: 'PERSONAL' },
-        { label: 'Phone Number', filled: Boolean(profile.phone?.trim()), tab: 'PERSONAL' },
-        { label: 'Personal Email', filled: Boolean(profile.personalEmail?.trim()), tab: 'PERSONAL' },
-        { label: 'Address', filled: Boolean(profile.address?.trim()), tab: 'PERSONAL' },
-        { label: 'Blood Group', filled: Boolean(profile.bloodGroup?.trim()), tab: 'PERSONAL' },
-        { label: 'Emergency Contact', filled: Boolean(profile.emergencyContact?.trim()), tab: 'PERSONAL' },
-        { label: 'Qualification', filled: Boolean(profile.qualification?.trim()), tab: 'PROFESSIONAL' },
-        { label: 'Specialisation', filled: Boolean(profile.specialization?.trim()), tab: 'PROFESSIONAL' },
+        { label: 'Full Name', filled: Boolean((profile?.fullName ?? user.fullName)?.trim()), tab: 'PERSONAL' },
         {
-          label: 'Years of Experience',
-          filled: profile.experienceYears !== null && profile.experienceYears !== undefined,
+          label: 'Designation',
+          filled: Boolean((profile?.designation ?? user.designation)?.trim()),
           tab: 'PROFESSIONAL',
         },
-        { label: 'Joining Date', filled: Boolean(profile.joiningDate?.trim()), tab: 'PROFESSIONAL' },
-        { label: 'Short Bio', filled: Boolean(profile.bio?.trim()), tab: 'PROFESSIONAL' },
+        { label: 'Profile Photo', filled: Boolean(profile?.profilePhotoData?.trim()), tab: 'PERSONAL' },
+        { label: 'Date of Birth', filled: Boolean((profile?.dob ?? user.dob)?.trim()), tab: 'PERSONAL' },
+        { label: 'Gender', filled: Boolean(profile?.gender?.trim()), tab: 'PERSONAL' },
+        {
+          label: "Father's Name",
+          filled: Boolean((profile?.fatherName ?? user.fatherName)?.trim()),
+          tab: 'PERSONAL',
+        },
+        { label: 'Phone Number', filled: Boolean((profile?.phone ?? user.phone)?.trim()), tab: 'PERSONAL' },
+        { label: 'Personal Email', filled: Boolean(profile?.personalEmail?.trim()), tab: 'PERSONAL' },
+        { label: 'Address', filled: Boolean(profile?.address?.trim()), tab: 'PERSONAL' },
+        { label: 'Blood Group', filled: Boolean(profile?.bloodGroup?.trim()), tab: 'PERSONAL' },
+        { label: 'Emergency Contact', filled: Boolean(profile?.emergencyContact?.trim()), tab: 'PERSONAL' },
+        { label: 'Qualification', filled: Boolean(profile?.qualification?.trim()), tab: 'PROFESSIONAL' },
+        { label: 'Specialisation', filled: Boolean(profile?.specialization?.trim()), tab: 'PROFESSIONAL' },
+        {
+          label: 'Years of Experience',
+          filled: profile?.experienceYears !== null && profile?.experienceYears !== undefined,
+          tab: 'PROFESSIONAL',
+        },
+        { label: 'Joining Date', filled: Boolean(profile?.joiningDate?.trim()), tab: 'PROFESSIONAL' },
+        { label: 'Short Bio', filled: Boolean(profile?.bio?.trim()), tab: 'PROFESSIONAL' },
       ];
       const completed = checks.filter((c) => c.filled).length;
       return {
@@ -829,12 +838,12 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           </div>
         </div>
 
-        {/* Identity Row */}
-        <div className="px-5 sm:px-8 pb-6">
-          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 -mt-12 sm:-mt-14 relative">
-            <div className="flex flex-col sm:flex-row sm:items-end gap-4 min-w-0">
+        {/* Identity Row (only the round avatar overlaps the cover edge; all text sits fully below the navy cover) */}
+        <div className="px-5 sm:px-8 pt-3 sm:pt-4 pb-6">
+          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 relative">
+            <div className="flex flex-col sm:flex-row sm:items-start gap-4 min-w-0 flex-1">
               {/* Large Round Profile Photo or Initials */}
-              <div className="relative shrink-0 self-start">
+              <div className="relative z-10 shrink-0 self-start -mt-14 sm:-mt-16">
                 <div className="w-24 h-24 sm:w-28 sm:h-28 rounded-full ring-4 ring-white dark:ring-[#111C2E] bg-[#0F294A] dark:bg-amber-600 text-white flex items-center justify-center overflow-hidden shadow-md">
                   {activePhotoUrl && !photoImgFailed ? (
                     <img
@@ -864,8 +873,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 )}
               </div>
 
-              {/* Name, Designation & Status */}
-              <div className="min-w-0 sm:pb-1.5">
+              {/* Name, Designation & Status (always below the navy cover) */}
+              <div className="min-w-0 flex-1 pt-0.5">
                 <div className="flex flex-wrap items-center gap-2.5">
                   <h1 className="text-xl sm:text-2xl font-bold text-slate-900 dark:text-white tracking-tight break-words">
                     {displayName}
@@ -899,7 +908,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
             {/* Principal Action Buttons */}
             {isPrincipal && (
-              <div className="flex flex-wrap items-center gap-2 sm:pb-1.5 shrink-0">
+              <div className="flex flex-wrap items-center gap-2 sm:pt-0.5 shrink-0">
                 {isEditing ? (
                   <>
                     <button

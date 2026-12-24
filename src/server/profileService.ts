@@ -442,6 +442,7 @@ export function validateProfileUpdatePayload(body: unknown, isPrincipal: boolean
 
 export function computeProfileCompletion(profile: {
   fullName?: string | null;
+  designation?: string | null;
   dob?: string | null;
   gender?: string | null;
   fatherName?: string | null;
@@ -459,6 +460,7 @@ export function computeProfileCompletion(profile: {
 }): { completed: number; total: number; percentage: number } {
   const checks = [
     Boolean(profile.fullName && profile.fullName.trim()),
+    Boolean(profile.designation && profile.designation.trim()),
     Boolean(profile.dob && profile.dob.trim()),
     Boolean(profile.gender && profile.gender.trim()),
     Boolean(profile.fatherName && profile.fatherName.trim()),

@@ -102,8 +102,8 @@ function safeWorksheetName(raw: string, used: Set<string>): string {
 function loadVvceLogoBase64(): string | null {
   try {
     const candidates = [
-      path.resolve(process.cwd(), 'public/assets/aistudio/image_8a9db344.png'),
-      path.resolve(process.cwd(), 'dist/assets/aistudio/image_8a9db344.png'),
+      path.resolve(process.cwd(), 'public/assets/vvce-logo.png'),
+      path.resolve(process.cwd(), 'dist/assets/vvce-logo.png'),
     ];
     for (const p of candidates) {
       if (fs.existsSync(p)) {

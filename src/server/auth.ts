@@ -138,6 +138,7 @@ function resolveSessionSecret(): string {
   const configured = process.env.SESSION_SECRET?.trim();
   if (configured && configured.length >= 16) return configured;
   const runtimeSecret =
+    process.env.DATABASE_URL?.trim() ||
     process.env.SQL_PASSWORD?.trim() ||
     process.env.FIREBASE_PRIVATE_KEY?.trim() ||
     process.env.GEMINI_API_KEY?.trim();
@@ -369,20 +370,49 @@ export function verifyCsrfForRequest(req: Request, sessionToken: string): boolea
   return timingSafeEqualStrings(headerToken, expected) && timingSafeEqualStrings(cookieToken, expected);
 }
 
+export function isAiStudioPreviewRequest(req: Request): boolean {
+  const previewPattern = /^ais-(dev|pre)-[a-z0-9-]+(?:\.[a-z0-9-]+)*\.run\.app$/i;
+  const rawHost = req.headers['x-forwarded-host'] ?? req.headers.host;
+  const firstHost = (Array.isArray(rawHost) ? rawHost[0] : String(rawHost || ''))
+    .split(',')[0]
+    .trim()
+    .split(':')[0]
+    .toLowerCase();
+  if (previewPattern.test(firstHost)) return true;
+
+  for (const headerName of ['origin', 'referer'] as const) {
+    const rawVal = req.headers[headerName];
+    if (typeof rawVal !== 'string' || !rawVal.trim()) continue;
+    try {
+      const hostname = new URL(rawVal).hostname.toLowerCase();
+      if (previewPattern.test(hostname)) return true;
+    } catch {
+      // ignore malformed URL header
+    }
+  }
+  return false;
+}
+
+function getBaseAuthCookieOptions(req: Request, rememberSession: boolean) {
+  const secure = isSecureRequest(req);
+  const partitionedPreview = secure && isAiStudioPreviewRequest(req);
+  return {
+    sameSite: (partitionedPreview ? 'none' : 'lax') as 'none' | 'lax',
+    secure,
+    path: '/',
+    ...(partitionedPreview ? { partitioned: true } : {}),
+    ...(rememberSession ? { maxAge: REMEMBER_TOKEN_TTL_MS } : {}),
+  };
+}
+
 export function setAuthCookies(
   res: Response,
   req: Request,
   sessionToken: string,
   rememberSession: boolean
 ): string {
-  const secure = isSecureRequest(req);
   const csrfToken = deriveCsrfToken(sessionToken);
-  const common = {
-    sameSite: 'lax' as const,
-    secure,
-    path: '/',
-    ...(rememberSession ? { maxAge: REMEMBER_TOKEN_TTL_MS } : {}),
-  };
+  const common = getBaseAuthCookieOptions(req, rememberSession);
   res.cookie(SESSION_COOKIE_NAME, sessionToken, {
     ...common,
     httpOnly: true,
@@ -395,18 +425,14 @@ export function setAuthCookies(
 }
 
 export function clearAuthCookies(res: Response, req: Request): void {
-  const secure = isSecureRequest(req);
+  const common = getBaseAuthCookieOptions(req, false);
   res.clearCookie(SESSION_COOKIE_NAME, {
+    ...common,
     httpOnly: true,
-    sameSite: 'lax',
-    secure,
-    path: '/',
   });
   res.clearCookie(CSRF_COOKIE_NAME, {
+    ...common,
     httpOnly: false,
-    sameSite: 'lax',
-    secure,
-    path: '/',
   });
 }
 

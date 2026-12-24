@@ -8,7 +8,7 @@ import { EASE_OUT_EXPO } from './MotionPrimitives';
 export const OFFICIAL_VVCE_ADDRESS =
   'P.B. No.206, Kannada Sahithya Parishath Rd, III Stage Gokulam, Mysuru, Karnataka 570017';
 
-const VVCE_CAMPUS_VIDEO_SRC = '/assets/aistudio/gemini_generated_video_06997b63_cccbaf9a.mp4';
+const VVCE_CAMPUS_VIDEO_SRC = '/assets/vvce-campus-tour.mp4';
 const VVCE_CAMPUS_POSTER_SRC = '/src/assets/images/campus_login_hero_1795715625874.jpg';
 
 interface VVCECampusDroneTourProps {

@@ -187,6 +187,7 @@ export default function App() {
   const initialHashBeforeAuthRef = useRef<string>(
     typeof window !== 'undefined' ? window.location.hash : ''
   );
+  const navStackRef = useRef<string[]>([]);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
 
@@ -304,8 +305,9 @@ export default function App() {
       })
       .catch(() => {});
 
-    apiFetch<{ user: AuthUser; csrfToken?: string | null }>('/api/auth/me')
-      .then((res) => {
+    const restoreSession = async (attempt = 0): Promise<void> => {
+      try {
+        const res = await apiFetch<{ user: AuthUser; csrfToken?: string | null }>('/api/auth/me');
         if (!active || !res?.user) return;
         if (res.csrfToken) setCsrfToken(res.csrfToken);
         setUser(res.user);
@@ -315,27 +317,32 @@ export default function App() {
           setTheme(savedTheme);
         }
         const parsed = parseRouteHash(window.location.hash);
-        if (parsed) {
-          setActiveNav(parsed.nav);
-          setSelectedDeptId(parsed.deptId);
-          setSelectedFacultyId(parsed.facultyId);
-        } else {
-          const fallbackNav: NavSection = res.user.role === 'NON_FACULTY' ? 'profile' : 'dashboard';
-          setActiveNav(fallbackNav);
-          setSelectedDeptId(null);
-          setSelectedFacultyId(null);
-          window.history.replaceState(
-            { nav: fallbackNav, deptId: null, facultyId: null },
-            '',
-            buildRouteHash({ nav: fallbackNav, deptId: null, facultyId: null })
-          );
-        }
-      })
-      .catch(() => {
+        const nextRoute: AppRouteState = parsed
+          ? parsed
+          : {
+              nav: res.user.role === 'NON_FACULTY' ? 'profile' : 'dashboard',
+              deptId: null,
+              facultyId: null,
+            };
+        const canonicalHash = buildRouteHash(nextRoute);
+        setActiveNav(nextRoute.nav);
+        setSelectedDeptId(nextRoute.deptId);
+        setSelectedFacultyId(nextRoute.facultyId);
+        navStackRef.current = [canonicalHash];
+        window.history.replaceState(nextRoute, '', canonicalHash);
+      } catch (err) {
         if (!active) return;
+        const status = (err as { status?: number })?.status;
+        const isTransient = status === undefined || status === 408 || status === 502 || status === 503 || status === 504;
+        if (isTransient && attempt < 1) {
+          await new Promise((resolve) => setTimeout(resolve, 800));
+          if (active) return restoreSession(attempt + 1);
+          return;
+        }
         setCsrfToken(null);
         setUser(null);
-        // Strip any protected hash from URL while signed out (remember it for immediate post-login redirect)
+        navStackRef.current = [];
+        // Only strip protected hash when server explicitly rejects auth (or final attempt fails)
         if (window.location.hash) {
           initialHashBeforeAuthRef.current = window.location.hash;
           window.history.replaceState(
@@ -344,10 +351,12 @@ export default function App() {
             `${window.location.pathname}${window.location.search}`
           );
         }
-      })
-      .finally(() => {
+      } finally {
         if (active) setAuthChecked(true);
-      });
+      }
+    };
+
+    void restoreSession();
 
     return () => {
       active = false;
@@ -467,10 +476,12 @@ export default function App() {
     const nextRoute: AppRouteState = intended
       ? intended
       : { nav: fallbackNav, deptId: null, facultyId: null };
+    const nextHash = buildRouteHash(nextRoute);
     setActiveNav(nextRoute.nav);
     setSelectedDeptId(nextRoute.deptId);
     setSelectedFacultyId(nextRoute.facultyId);
-    window.history.replaceState(nextRoute, '', buildRouteHash(nextRoute));
+    navStackRef.current = [nextHash];
+    window.history.replaceState(nextRoute, '', nextHash);
   };
 
   const handleSignOut = async () => {
@@ -496,6 +507,7 @@ export default function App() {
     setEvents([]);
     setNotifications([]);
     initialHashBeforeAuthRef.current = '';
+    navStackRef.current = [];
     clearOfflineCaches();
     window.history.replaceState(
       { signedOut: true },
@@ -808,8 +820,14 @@ export default function App() {
     const targetHash = buildRouteHash(route);
     if (window.location.hash !== targetHash) {
       if (mode === 'replace') {
+        if (navStackRef.current.length > 0) {
+          navStackRef.current[navStackRef.current.length - 1] = targetHash;
+        } else {
+          navStackRef.current = [targetHash];
+        }
         window.history.replaceState(route, '', targetHash);
       } else {
+        navStackRef.current.push(targetHash);
         window.history.pushState(route, '', targetHash);
       }
     }
@@ -858,7 +876,17 @@ export default function App() {
       setMobileMenuOpen(false);
 
       const canonicalHash = buildRouteHash(resolved);
+      if (navStackRef.current.length >= 2 && navStackRef.current[navStackRef.current.length - 2] === canonicalHash) {
+        navStackRef.current.pop();
+      } else if (navStackRef.current[navStackRef.current.length - 1] !== canonicalHash) {
+        navStackRef.current.push(canonicalHash);
+      }
       if (window.location.hash !== canonicalHash) {
+        if (navStackRef.current.length > 0) {
+          navStackRef.current[navStackRef.current.length - 1] = canonicalHash;
+        } else {
+          navStackRef.current = [canonicalHash];
+        }
         window.history.replaceState(resolved, '', canonicalHash);
       }
     };
@@ -903,6 +931,15 @@ export default function App() {
   const handleDepartmentChange = useCallback(
     (deptId: number | null) => {
       const route: AppRouteState = { nav: 'academics', deptId, facultyId: null };
+      const targetHash = buildRouteHash(route);
+      if (
+        deptId === null &&
+        navStackRef.current.length >= 2 &&
+        navStackRef.current[navStackRef.current.length - 2] === targetHash
+      ) {
+        window.history.back();
+        return;
+      }
       setSelectedDeptId(deptId);
       setSelectedFacultyId(null);
       syncRouteToHistory(route, 'push');
@@ -918,6 +955,15 @@ export default function App() {
         deptId: navForFaculty === 'academics' ? selectedDeptId : null,
         facultyId,
       };
+      const targetHash = buildRouteHash(route);
+      if (
+        facultyId === null &&
+        navStackRef.current.length >= 2 &&
+        navStackRef.current[navStackRef.current.length - 2] === targetHash
+      ) {
+        window.history.back();
+        return;
+      }
       setSelectedFacultyId(facultyId);
       syncRouteToHistory(route, 'push');
     },

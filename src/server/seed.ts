@@ -31,8 +31,9 @@ import {
 } from './auth.ts';
 import { resolveLeadershipPasswordPatch, resolvePrincipalPasswordPatch } from './passwordService.ts';
 
-export const DEFAULT_VVCE_LOGO_URL = '/assets/aistudio/image_8a9db344.png';
+export const DEFAULT_VVCE_LOGO_URL = '/assets/vvce-logo.png';
 const LEGACY_GENERATED_LOGO_URL = '/src/assets/images/vvce_official_logo_1795737770589.jpg';
+const LEGACY_AISTUDIO_LOGO_URL = '/assets/aistudio/image_8a9db344.png';
 
 let seedPromise: Promise<void> | null = null;
 let seeded = false;
@@ -77,7 +78,10 @@ async function syncExistingPilotUpgrades(): Promise<void> {
     const val = brandRows[0].value as Record<string, unknown>;
     const currentLogo = typeof val.logoUrl === 'string' ? val.logoUrl.trim() : '';
     const currentInst = typeof val.institutionName === 'string' ? val.institutionName.trim() : '';
-    const needsLogoFix = !currentLogo || currentLogo === LEGACY_GENERATED_LOGO_URL;
+    const needsLogoFix =
+      !currentLogo ||
+      currentLogo === LEGACY_GENERATED_LOGO_URL ||
+      currentLogo === LEGACY_AISTUDIO_LOGO_URL;
     const needsNameFix = !currentInst || /vivekananda/i.test(currentInst);
     if (needsLogoFix || needsNameFix) {
       await db

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 
-export const DEFAULT_VVCE_LOGO = '/assets/aistudio/image_8a9db344.png';
+export const DEFAULT_VVCE_LOGO = '/assets/vvce-logo.png';
 
 interface VVCELogoProps {
   logoUrl?: string;

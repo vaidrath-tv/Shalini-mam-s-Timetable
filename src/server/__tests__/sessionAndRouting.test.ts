@@ -8,6 +8,7 @@ import {
   clearAuthCookies,
   deriveCsrfToken,
   extractRequestToken,
+  isAiStudioPreviewRequest,
   isSecureRequest,
   issueSessionToken,
   parseCookieHeader,
@@ -92,6 +93,59 @@ describe('HttpOnly Session Cookies & Expiry', () => {
     const { res, cookies } = makeMockRes();
     setAuthCookies(res, req, token, false);
     expect(cookies.every((c) => c.options.secure === true)).toBe(true);
+  });
+
+  it('keeps SameSite=Lax on Render and Vercel hosts and uses Partitioned SameSite=None only on AI Studio preview hosts', () => {
+    const renderReq = makeMockReq({
+      headers: { host: 'vvcetimetable.onrender.com', 'x-forwarded-proto': 'https' },
+    });
+    const vercelReq = makeMockReq({
+      headers: { host: 'vvcetimetable.vercel.app', 'x-forwarded-proto': 'https' },
+    });
+    const previewReq = makeMockReq({
+      headers: {
+        host: 'ais-dev-boszer6l7vrtxlc7atuofy-1019542918836.asia-east1.run.app',
+        'x-forwarded-proto': 'https',
+      },
+    });
+
+    const previewOriginReq = makeMockReq({
+      headers: {
+        host: '127.0.0.1:3000',
+        origin: 'https://ais-dev-boszer6l7vrtxlc7atuofy-1019542918836.asia-east1.run.app',
+        'x-forwarded-proto': 'https',
+      },
+    });
+
+    expect(isAiStudioPreviewRequest(renderReq)).toBe(false);
+    expect(isAiStudioPreviewRequest(vercelReq)).toBe(false);
+    expect(isAiStudioPreviewRequest(previewReq)).toBe(true);
+    expect(isAiStudioPreviewRequest(previewOriginReq)).toBe(true);
+
+    const token = issueSessionToken(1, 'SUPER_ADMIN', 1, false);
+    const renderRes = makeMockRes();
+    setAuthCookies(renderRes.res, renderReq, token, false);
+    expect(renderRes.cookies.every((c) => c.options.sameSite === 'lax' && c.options.partitioned === undefined)).toBe(true);
+
+    const previewRes = makeMockRes();
+    setAuthCookies(previewRes.res, previewReq, token, false);
+    expect(
+      previewRes.cookies.every(
+        (c) => c.options.sameSite === 'none' && c.options.secure === true && c.options.partitioned === true
+      )
+    ).toBe(true);
+
+    const previewClear = makeMockRes();
+    clearAuthCookies(previewClear.res, previewReq);
+    expect(
+      previewClear.cookies.every(
+        (c) =>
+          c.cleared === true &&
+          c.options.sameSite === 'none' &&
+          c.options.secure === true &&
+          c.options.partitioned === true
+      )
+    ).toBe(true);
   });
 
   it('clears both session and CSRF cookies with matching attributes on logout', () => {

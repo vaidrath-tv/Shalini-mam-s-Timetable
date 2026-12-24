@@ -192,7 +192,9 @@ router.get('/branding', async (_req, res: Response) => {
     const stored = rows[0]?.value as Record<string, unknown> | undefined;
     const rawLogo = stored?.logoUrl ? String(stored.logoUrl).trim() : '';
     const effectiveLogo =
-      !rawLogo || rawLogo === '/src/assets/images/vvce_official_logo_1795737770589.jpg'
+      !rawLogo ||
+      rawLogo === '/src/assets/images/vvce_official_logo_1795737770589.jpg' ||
+      rawLogo === '/assets/aistudio/image_8a9db344.png'
         ? DEFAULT_VVCE_LOGO_URL
         : rawLogo;
     res.json({

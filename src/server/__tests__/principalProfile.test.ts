@@ -252,8 +252,8 @@ describe('Privacy & Campus AI Isolation', () => {
     expect(ownProfile.personalEmail).toBe('principal.personal@example.com');
     expect(ownProfile.profilePhotoData).toBe(VALID_PNG_DATA_URL);
     expect(ownProfile.completion.percentage).toBe(100);
-    expect(ownProfile.completion.completed).toBe(15);
-    expect(ownProfile.completion.total).toBe(15);
+    expect(ownProfile.completion.completed).toBe(16);
+    expect(ownProfile.completion.total).toBe(16);
   });
 
   it('computes partial profile completion accurately', () => {
@@ -263,8 +263,8 @@ describe('Privacy & Campus AI Isolation', () => {
       bio: 'Short bio',
     });
     expect(stats.completed).toBe(3);
-    expect(stats.total).toBe(15);
-    expect(stats.percentage).toBe(20);
+    expect(stats.total).toBe(16);
+    expect(stats.percentage).toBe(19);
   });
 
   it('does not expose private profile columns in Campus AI context or directory routes', () => {
