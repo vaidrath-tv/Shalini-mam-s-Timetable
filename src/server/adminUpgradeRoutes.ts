@@ -36,6 +36,8 @@ import {
   type AuthRequest,
   type UserRole,
 } from './auth.ts';
+import { ROOM_MANAGE_ROLES } from '../lib/roomTypes.ts';
+import { getRoomDeleteCheck } from './roomsService.ts';
 import {
   analyzeTimetableImpact,
   dateToDayCode,
@@ -2508,7 +2510,7 @@ router.post('/admin/bulk/faculty', requireAuth, requireRoles(...ADMIN_ROLES), as
   }
 });
 
-router.post('/admin/bulk/rooms', requireAuth, requireRoles(...ADMIN_ROLES), async (req: AuthRequest, res: Response) => {
+router.post('/admin/bulk/rooms', requireAuth, requireRoles(...ROOM_MANAGE_ROLES), async (req: AuthRequest, res: Response) => {
   try {
     const { action, ids } = req.body || {};
     const validIds = Array.isArray(ids) ? ids.map(Number).filter((n) => Number.isInteger(n) && n > 0) : [];
@@ -2517,10 +2519,23 @@ router.post('/admin/bulk/rooms', requireAuth, requireRoles(...ADMIN_ROLES), asyn
     }
 
     if (action === 'ACTIVATE') {
-      await db.update(rooms).set({ active: true }).where(inArray(rooms.id, validIds));
+      await db.update(rooms).set({ active: true, status: 'AVAILABLE' }).where(inArray(rooms.id, validIds));
     } else if (action === 'DEACTIVATE') {
-      await db.update(rooms).set({ active: false }).where(inArray(rooms.id, validIds));
+      await db.update(rooms).set({ active: false, status: 'INACTIVE' }).where(inArray(rooms.id, validIds));
     } else if (action === 'DELETE') {
+      const blockedReasons: string[] = [];
+      for (const rid of validIds) {
+        const check = await getRoomDeleteCheck(rid);
+        if (check.room && check.blockers.blocked) {
+          blockedReasons.push(`${check.room.roomNumber}: used by ${check.blockers.summary}`);
+        }
+      }
+      if (blockedReasons.length > 0) {
+        return res.status(409).json({
+          error: `Cannot delete selected room(s) because they are in use. ${blockedReasons.join(' | ')}`,
+          blockers: blockedReasons,
+        });
+      }
       await db.delete(rooms).where(inArray(rooms.id, validIds));
     }
 

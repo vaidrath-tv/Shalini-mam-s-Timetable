@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Router, type Response } from 'express';
-import { and, asc, eq, inArray } from 'drizzle-orm';
+import { and, asc, eq, inArray, sql } from 'drizzle-orm';
 import ExcelJS from 'exceljs';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -10,6 +10,7 @@ import {
   academicCalendarBlocks,
   academicYears,
   auditLogs,
+  buildingFloors,
   buildings,
   campusSettings,
   departmentBuildingAccess,
@@ -25,6 +26,20 @@ import {
   requireRoles,
   type AuthRequest,
 } from './auth.ts';
+import {
+  ROOM_MANAGE_ROLES,
+  canManageRoomsAndBlocks,
+  isRoomAutoSchedulable,
+  normalizeBuildingMatchKey,
+  parseFloorLevelOrder,
+} from '../lib/roomTypes.ts';
+import {
+  ensureBuildingFloorsExist,
+  getBlockDeleteCheck,
+  getEnrichedBuildingsAndUnassigned,
+  getFloorDeleteCheck,
+  isPgUniqueViolation,
+} from './roomsService.ts';
 
 const router = Router();
 
@@ -515,59 +530,131 @@ router.get('/calendar/export', requireAuth, async (req: AuthRequest, res: Respon
 });
 
 // ============================================================================
-// TASK C: BUILDINGS, DEPARTMENT-BUILDING ACCESS & LOAD VVCE BLOCKS
+// TASK C: BUILDINGS, FLOORS, DEPARTMENT-BUILDING ACCESS & LOAD VVCE BLOCKS
 // ============================================================================
-router.get('/buildings', requireAuth, async (_req: AuthRequest, res: Response) => {
+router.get('/buildings', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
-    const [allBuildings, allAccess, allDepts, allRooms] = await Promise.all([
-      db.select().from(buildings).orderBy(asc(buildings.code)),
-      db.select().from(departmentBuildingAccess),
-      db.select().from(departments),
-      db.select().from(rooms),
-    ]);
-    const deptMap = new Map(allDepts.map((d) => [d.id, d]));
-    const enriched = allBuildings.map((b) => {
-      const accessRows = allAccess
-        .filter((a) => a.buildingId === b.id)
-        .map((a) => ({
-          ...a,
-          departmentCode: deptMap.get(a.departmentId)?.code || '',
-          departmentName: deptMap.get(a.departmentId)?.name || '',
-        }));
-      const roomCount = allRooms.filter(
-        (r) =>
-          r.building.toLowerCase() === b.name.toLowerCase() ||
-          r.building.toLowerCase() === b.code.toLowerCase()
-      ).length;
-      return {
-        ...b,
-        departments: accessRows,
-        roomCount,
-      };
+    const data = await getEnrichedBuildingsAndUnassigned();
+    res.json({
+      buildings: data.buildings,
+      access: data.access,
+      unassignedGroups: data.unassignedGroups,
+      unassignedRoomCount: data.unassignedRoomCount,
+      canManage: canManageRoomsAndBlocks(req.authUser?.role),
     });
-    res.json({ buildings: enriched, access: allAccess });
   } catch (err) {
     console.error('List buildings error:', err);
     res.status(500).json({ error: 'Unable to load campus buildings.' });
   }
 });
 
-router.post('/buildings', requireAuth, requireRoles(...ADMIN_ROLES), async (req: AuthRequest, res: Response) => {
+router.get('/buildings/:id', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
-    const { code, name, floors, floorsCount, description } = req.body || {};
-    if (!code?.trim() || !name?.trim()) {
-      return res.status(400).json({ error: 'Building code and name are required.' });
+    const buildingId = Number(req.params.id);
+    if (!Number.isInteger(buildingId) || buildingId <= 0) {
+      return res.status(400).json({ error: 'Invalid block ID.' });
     }
+    const data = await getEnrichedBuildingsAndUnassigned();
+    const bld = data.buildings.find((b) => b.id === buildingId);
+    if (!bld) {
+      return res.status(404).json({ error: 'Academic block not found.' });
+    }
+    const bName = normalizeBuildingMatchKey(bld.name);
+    const bCode = normalizeBuildingMatchKey(bld.code);
+    const blockRooms = data.allRooms.filter((r) => {
+      if (r.buildingId === bld.id) return true;
+      if (r.buildingId == null) {
+        const rb = normalizeBuildingMatchKey(r.building);
+        return rb === bName || rb === bCode;
+      }
+      return false;
+    });
+
+    const floorsSorted = [...(bld.floorsList || [])].sort(
+      (a, b) => a.levelOrder - b.levelOrder || a.id - b.id
+    );
+    const roomsByFloorId = new Map<number, typeof blockRooms>();
+    const ungroupedRooms: typeof blockRooms = [];
+    for (const r of blockRooms) {
+      const matchedFloor =
+        (r.floorId != null ? floorsSorted.find((f) => f.id === r.floorId) : null) ||
+        floorsSorted.find((f) => f.name.trim().toLowerCase() === r.floor.trim().toLowerCase()) ||
+        null;
+      if (matchedFloor) {
+        const list = roomsByFloorId.get(matchedFloor.id) || [];
+        list.push(r);
+        roomsByFloorId.set(matchedFloor.id, list);
+      } else {
+        ungroupedRooms.push(r);
+      }
+    }
+
+    const floorsWithRooms = floorsSorted.map((f) => ({
+      ...f,
+      rooms: (roomsByFloorId.get(f.id) || []).sort((a, b) =>
+        a.roomNumber.localeCompare(b.roomNumber, undefined, { numeric: true })
+      ),
+    }));
+
+    const deleteCheck = await getBlockDeleteCheck(buildingId);
+
+    res.json({
+      building: bld,
+      floors: floorsWithRooms,
+      ungroupedRooms,
+      totalRooms: blockRooms.length,
+      canManage: canManageRoomsAndBlocks(req.authUser?.role),
+      deleteCheck: {
+        blocked: deleteCheck.blockers.blocked,
+        summary: deleteCheck.blockers.summary,
+        items: deleteCheck.blockers.items,
+        counts: deleteCheck.counts,
+      },
+    });
+  } catch (err) {
+    console.error('Get building detail error:', err);
+    res.status(500).json({ error: 'Unable to load block details.' });
+  }
+});
+
+router.post('/buildings', requireAuth, requireRoles(...ROOM_MANAGE_ROLES), async (req: AuthRequest, res: Response) => {
+  try {
+    const { code, name, floors, floorsCount, description, homeDepartmentIds } = req.body || {};
+    const cleanCode = String(code || '').trim().toUpperCase();
+    const cleanName = String(name || '').trim();
+    if (!cleanCode || !cleanName) {
+      return res.status(400).json({ error: 'Block code and name are required.' });
+    }
+    const parsedFloors = Math.max(1, Math.min(20, Math.floor(Number(floors ?? floorsCount ?? 4) || 4)));
+
     const [created] = await db
       .insert(buildings)
       .values({
-        code: String(code).trim().toUpperCase(),
-        name: String(name).trim(),
-        floors: Math.max(1, Number(floors ?? floorsCount ?? 4)),
+        code: cleanCode,
+        name: cleanName,
+        floors: parsedFloors,
         description: String(description || '').trim(),
         active: true,
       })
       .returning();
+
+    const createdFloors = await ensureBuildingFloorsExist(created.id, parsedFloors);
+
+    if (Array.isArray(homeDepartmentIds)) {
+      const validDeptIds = Array.from(
+        new Set(homeDepartmentIds.map(Number).filter((id) => Number.isInteger(id) && id > 0))
+      );
+      for (const deptId of validDeptIds) {
+        await db.insert(departmentBuildingAccess).values({
+          departmentId: deptId,
+          buildingId: created.id,
+          accessType: 'HOME',
+          priority: 1,
+        });
+        await db.update(departments).set({ building: created.name }).where(eq(departments.id, deptId));
+      }
+    }
+
     await db.insert(auditLogs).values({
       actorId: req.authUser!.id,
       actorEmail: req.authUser!.email,
@@ -575,16 +662,363 @@ router.post('/buildings', requireAuth, requireRoles(...ADMIN_ROLES), async (req:
       action: 'CREATE_BUILDING',
       entityType: 'building',
       entityId: String(created.id),
-      summary: `Created campus building ${created.name} (${created.code}).`,
+      summary: `Created campus block ${created.name} (${created.code}) with ${createdFloors.length} floor(s).`,
     });
-    res.status(201).json(created);
+    res.status(201).json({ ...created, floorsList: createdFloors });
   } catch (err) {
+    if (isPgUniqueViolation(err)) {
+      return res.status(409).json({ error: 'A block with this code already exists.' });
+    }
     console.error('Create building error:', err);
-    res.status(400).json({ error: 'Unable to create building. Ensure code is unique.' });
+    res.status(400).json({ error: 'Unable to create block. Ensure code is unique.' });
   }
 });
 
-router.post('/buildings/access', requireAuth, requireRoles(...ADMIN_ROLES), async (req: AuthRequest, res: Response) => {
+router.patch('/buildings/:id', requireAuth, requireRoles(...ROOM_MANAGE_ROLES), async (req: AuthRequest, res: Response) => {
+  try {
+    const buildingId = Number(req.params.id);
+    if (!Number.isInteger(buildingId) || buildingId <= 0) {
+      return res.status(400).json({ error: 'Invalid block ID.' });
+    }
+    const [existing] = await db.select().from(buildings).where(eq(buildings.id, buildingId)).limit(1);
+    if (!existing) {
+      return res.status(404).json({ error: 'Academic block not found.' });
+    }
+
+    const { name, code, description, floors, floorsCount, homeDepartmentIds } = req.body || {};
+    const patch: Partial<typeof buildings.$inferInsert> = {};
+
+    if (name !== undefined) {
+      const cleanName = String(name || '').trim();
+      if (!cleanName) return res.status(400).json({ error: 'Block name cannot be empty.' });
+      patch.name = cleanName;
+    }
+    if (code !== undefined) {
+      const cleanCode = String(code || '').trim().toUpperCase();
+      if (!cleanCode) return res.status(400).json({ error: 'Block code cannot be empty.' });
+      patch.code = cleanCode;
+    }
+    if (description !== undefined) {
+      patch.description = String(description || '').trim();
+    }
+    const rawFloors = floors ?? floorsCount;
+    let nextFloorCount = existing.floors;
+    if (rawFloors !== undefined) {
+      nextFloorCount = Math.max(1, Math.min(20, Math.floor(Number(rawFloors) || 1)));
+      patch.floors = nextFloorCount;
+    }
+
+    let updated = existing;
+    if (Object.keys(patch).length > 0) {
+      [updated] = await db
+        .update(buildings)
+        .set(patch)
+        .where(eq(buildings.id, buildingId))
+        .returning();
+    }
+
+    // Keep text building name in sync on rooms linked to this block if renamed
+    if (updated.name !== existing.name) {
+      await db
+        .update(rooms)
+        .set({ building: updated.name })
+        .where(eq(rooms.buildingId, buildingId));
+    }
+
+    // Ensure any newly requested floor levels exist without deleting existing custom floors
+    await ensureBuildingFloorsExist(buildingId, nextFloorCount);
+
+    // Sync HOME department mappings if explicitly provided
+    if (Array.isArray(homeDepartmentIds)) {
+      const desiredIds = new Set(
+        homeDepartmentIds.map(Number).filter((id) => Number.isInteger(id) && id > 0)
+      );
+      const currentHomeRows = await db
+        .select()
+        .from(departmentBuildingAccess)
+        .where(
+          and(
+            eq(departmentBuildingAccess.buildingId, buildingId),
+            eq(departmentBuildingAccess.accessType, 'HOME')
+          )
+        );
+      for (const row of currentHomeRows) {
+        if (!desiredIds.has(row.departmentId)) {
+          await db.delete(departmentBuildingAccess).where(eq(departmentBuildingAccess.id, row.id));
+        }
+      }
+      const existingAllForBuilding = await db
+        .select()
+        .from(departmentBuildingAccess)
+        .where(eq(departmentBuildingAccess.buildingId, buildingId));
+      const existingByDept = new Map(existingAllForBuilding.map((r) => [r.departmentId, r]));
+
+      for (const deptId of desiredIds) {
+        const cur = existingByDept.get(deptId);
+        if (cur) {
+          if (cur.accessType !== 'HOME') {
+            await db
+              .update(departmentBuildingAccess)
+              .set({ accessType: 'HOME', priority: 1 })
+              .where(eq(departmentBuildingAccess.id, cur.id));
+          }
+        } else {
+          await db.insert(departmentBuildingAccess).values({
+            departmentId: deptId,
+            buildingId,
+            accessType: 'HOME',
+            priority: 1,
+          });
+        }
+        await db.update(departments).set({ building: updated.name }).where(eq(departments.id, deptId));
+      }
+    }
+
+    await db.insert(auditLogs).values({
+      actorId: req.authUser!.id,
+      actorEmail: req.authUser!.email,
+      actorRole: req.authUser!.role,
+      action: 'UPDATE_BUILDING',
+      entityType: 'building',
+      entityId: String(buildingId),
+      beforeState: existing as unknown as Record<string, unknown>,
+      afterState: updated as unknown as Record<string, unknown>,
+      summary: `Updated campus block ${updated.name} (${updated.code}).`,
+    });
+
+    const data = await getEnrichedBuildingsAndUnassigned();
+    const enriched = data.buildings.find((b) => b.id === buildingId) || updated;
+    res.json(enriched);
+  } catch (err) {
+    if (isPgUniqueViolation(err)) {
+      return res.status(409).json({ error: 'Another block already uses this code.' });
+    }
+    console.error('Update building error:', err);
+    res.status(500).json({ error: 'Unable to update block.' });
+  }
+});
+
+router.delete('/buildings/:id', requireAuth, requireRoles(...ROOM_MANAGE_ROLES), async (req: AuthRequest, res: Response) => {
+  try {
+    const buildingId = Number(req.params.id);
+    if (!Number.isInteger(buildingId) || buildingId <= 0) {
+      return res.status(400).json({ error: 'Invalid block ID.' });
+    }
+    const check = await getBlockDeleteCheck(buildingId);
+    if (!check.building) {
+      return res.status(404).json({ error: 'Academic block not found.' });
+    }
+    if (check.blockers.blocked) {
+      return res.status(409).json({
+        error: `Cannot delete block "${check.building.name}" because it is in use by ${check.blockers.summary}. Remove or reassign those items first.`,
+        blockers: check.blockers.items,
+        counts: check.counts,
+      });
+    }
+
+    await db.delete(buildings).where(eq(buildings.id, buildingId));
+
+    await db.insert(auditLogs).values({
+      actorId: req.authUser!.id,
+      actorEmail: req.authUser!.email,
+      actorRole: req.authUser!.role,
+      action: 'DELETE_BUILDING',
+      entityType: 'building',
+      entityId: String(buildingId),
+      beforeState: check.building as unknown as Record<string, unknown>,
+      summary: `Deleted empty campus block ${check.building.name} (${check.building.code}).`,
+    });
+
+    res.json({ deleted: true, id: buildingId, name: check.building.name });
+  } catch (err) {
+    console.error('Delete building error:', err);
+    res.status(500).json({ error: 'Unable to delete block.' });
+  }
+});
+
+// Floor CRUD
+router.post('/buildings/:id/floors', requireAuth, requireRoles(...ROOM_MANAGE_ROLES), async (req: AuthRequest, res: Response) => {
+  try {
+    const buildingId = Number(req.params.id);
+    if (!Number.isInteger(buildingId) || buildingId <= 0) {
+      return res.status(400).json({ error: 'Invalid block ID.' });
+    }
+    const [bld] = await db.select().from(buildings).where(eq(buildings.id, buildingId)).limit(1);
+    if (!bld) return res.status(404).json({ error: 'Academic block not found.' });
+
+    const cleanName = String(req.body?.name || '').trim();
+    if (!cleanName) {
+      return res.status(400).json({ error: 'Floor name is required (e.g., Ground Floor, 4th Floor).' });
+    }
+    const levelOrder =
+      req.body?.levelOrder !== undefined && req.body?.levelOrder !== '' && Number.isFinite(Number(req.body.levelOrder))
+        ? Math.floor(Number(req.body.levelOrder))
+        : parseFloorLevelOrder(cleanName);
+
+    const [dup] = await db
+      .select({ id: buildingFloors.id })
+      .from(buildingFloors)
+      .where(
+        and(
+          eq(buildingFloors.buildingId, buildingId),
+          sql`LOWER(TRIM(${buildingFloors.name})) = LOWER(TRIM(${cleanName}))`
+        )
+      )
+      .limit(1);
+    if (dup) {
+      return res.status(409).json({ error: `Floor "${cleanName}" already exists in ${bld.name}.` });
+    }
+
+    const [created] = await db
+      .insert(buildingFloors)
+      .values({
+        buildingId,
+        name: cleanName,
+        levelOrder,
+        active: true,
+      })
+      .returning();
+
+    const allFloors = await db
+      .select({ id: buildingFloors.id })
+      .from(buildingFloors)
+      .where(eq(buildingFloors.buildingId, buildingId));
+    if (allFloors.length > bld.floors) {
+      await db.update(buildings).set({ floors: allFloors.length }).where(eq(buildings.id, buildingId));
+    }
+
+    await db.insert(auditLogs).values({
+      actorId: req.authUser!.id,
+      actorEmail: req.authUser!.email,
+      actorRole: req.authUser!.role,
+      action: 'CREATE_BUILDING_FLOOR',
+      entityType: 'building_floor',
+      entityId: String(created.id),
+      summary: `Added floor "${created.name}" to block ${bld.name}.`,
+    });
+
+    res.status(201).json(created);
+  } catch (err) {
+    if (isPgUniqueViolation(err)) {
+      return res.status(409).json({ error: 'A floor with this name already exists in this block.' });
+    }
+    console.error('Create floor error:', err);
+    res.status(500).json({ error: 'Unable to add floor.' });
+  }
+});
+
+router.patch('/buildings/:id/floors/:floorId', requireAuth, requireRoles(...ROOM_MANAGE_ROLES), async (req: AuthRequest, res: Response) => {
+  try {
+    const buildingId = Number(req.params.id);
+    const floorId = Number(req.params.floorId);
+    if (!Number.isInteger(buildingId) || buildingId <= 0 || !Number.isInteger(floorId) || floorId <= 0) {
+      return res.status(400).json({ error: 'Invalid block or floor ID.' });
+    }
+    const [existing] = await db
+      .select()
+      .from(buildingFloors)
+      .where(and(eq(buildingFloors.id, floorId), eq(buildingFloors.buildingId, buildingId)))
+      .limit(1);
+    if (!existing) return res.status(404).json({ error: 'Floor not found in this block.' });
+
+    const cleanName = req.body?.name !== undefined ? String(req.body.name || '').trim() : existing.name;
+    if (!cleanName) return res.status(400).json({ error: 'Floor name cannot be empty.' });
+
+    if (cleanName.toLowerCase() !== existing.name.trim().toLowerCase()) {
+      const [dup] = await db
+        .select({ id: buildingFloors.id })
+        .from(buildingFloors)
+        .where(
+          and(
+            eq(buildingFloors.buildingId, buildingId),
+            sql`LOWER(TRIM(${buildingFloors.name})) = LOWER(TRIM(${cleanName}))`
+          )
+        )
+        .limit(1);
+      if (dup) {
+        return res.status(409).json({ error: `Another floor named "${cleanName}" already exists in this block.` });
+      }
+    }
+
+    const levelOrder =
+      req.body?.levelOrder !== undefined && req.body?.levelOrder !== '' && Number.isFinite(Number(req.body.levelOrder))
+        ? Math.floor(Number(req.body.levelOrder))
+        : existing.levelOrder;
+
+    const [updated] = await db
+      .update(buildingFloors)
+      .set({ name: cleanName, levelOrder })
+      .where(eq(buildingFloors.id, floorId))
+      .returning();
+
+    // Sync room floor text for rooms linked to this floor
+    if (updated.name !== existing.name) {
+      await db
+        .update(rooms)
+        .set({ floor: updated.name })
+        .where(eq(rooms.floorId, floorId));
+    }
+
+    await db.insert(auditLogs).values({
+      actorId: req.authUser!.id,
+      actorEmail: req.authUser!.email,
+      actorRole: req.authUser!.role,
+      action: 'UPDATE_BUILDING_FLOOR',
+      entityType: 'building_floor',
+      entityId: String(floorId),
+      beforeState: existing as unknown as Record<string, unknown>,
+      afterState: updated as unknown as Record<string, unknown>,
+      summary: `Renamed floor "${existing.name}" to "${updated.name}" (block #${buildingId}).`,
+    });
+
+    res.json(updated);
+  } catch (err) {
+    if (isPgUniqueViolation(err)) {
+      return res.status(409).json({ error: 'A floor with this name already exists in this block.' });
+    }
+    console.error('Update floor error:', err);
+    res.status(500).json({ error: 'Unable to update floor.' });
+  }
+});
+
+router.delete('/buildings/:id/floors/:floorId', requireAuth, requireRoles(...ROOM_MANAGE_ROLES), async (req: AuthRequest, res: Response) => {
+  try {
+    const buildingId = Number(req.params.id);
+    const floorId = Number(req.params.floorId);
+    if (!Number.isInteger(buildingId) || buildingId <= 0 || !Number.isInteger(floorId) || floorId <= 0) {
+      return res.status(400).json({ error: 'Invalid block or floor ID.' });
+    }
+    const check = await getFloorDeleteCheck(buildingId, floorId);
+    if (!check.floor) return res.status(404).json({ error: 'Floor not found in this block.' });
+    if (check.blockers.blocked) {
+      return res.status(409).json({
+        error: `Cannot remove floor "${check.floor.name}" because it is in use by ${check.blockers.summary}. Move or delete those spaces first.`,
+        blockers: check.blockers.items,
+        counts: check.counts,
+      });
+    }
+
+    await db.delete(buildingFloors).where(eq(buildingFloors.id, floorId));
+
+    await db.insert(auditLogs).values({
+      actorId: req.authUser!.id,
+      actorEmail: req.authUser!.email,
+      actorRole: req.authUser!.role,
+      action: 'DELETE_BUILDING_FLOOR',
+      entityType: 'building_floor',
+      entityId: String(floorId),
+      beforeState: check.floor as unknown as Record<string, unknown>,
+      summary: `Removed empty floor "${check.floor.name}" from block #${buildingId}.`,
+    });
+
+    res.json({ deleted: true, id: floorId, name: check.floor.name });
+  } catch (err) {
+    console.error('Delete floor error:', err);
+    res.status(500).json({ error: 'Unable to remove floor.' });
+  }
+});
+
+router.post('/buildings/access', requireAuth, requireRoles(...ROOM_MANAGE_ROLES), async (req: AuthRequest, res: Response) => {
   try {
     const departmentId = Number(req.body?.departmentId);
     const buildingId = Number(req.body?.buildingId);
@@ -627,7 +1061,7 @@ router.post('/buildings/access', requireAuth, requireRoles(...ADMIN_ROLES), asyn
 router.post(
   '/buildings/load-vvce-blocks',
   requireAuth,
-  requireRoles(...ADMIN_ROLES),
+  requireRoles(...ROOM_MANAGE_ROLES),
   async (req: AuthRequest, res: Response) => {
     try {
       const existingBuildings = await db.select().from(buildings);
@@ -660,13 +1094,14 @@ router.post(
             .update(buildings)
             .set({
               name: blk.name,
-              floors: blk.floorsCount,
-              description: blk.description,
+              floors: Math.max(bRow.floors, blk.floorsCount),
+              description: bRow.description || blk.description,
               active: true,
             })
             .where(eq(buildings.id, bRow.id))
             .returning();
         }
+        await ensureBuildingFloorsExist(bRow.id, bRow.floors);
         buildingsUpserted += 1;
 
         for (const dep of blk.departments) {
@@ -729,7 +1164,7 @@ router.post(
         action: 'LOAD_VVCE_BLOCKS',
         entityType: 'building',
         entityId: 'vvce-blocks',
-        summary: `Loaded VVCE blocks (${buildingsUpserted} blocks, ${departmentsUpdated} department profiles updated, ${accessLinksUpserted} HOME links upserted; existing custom blocks preserved).`,
+        summary: `Loaded VVCE blocks (${buildingsUpserted} blocks, ${departmentsUpdated} department profiles updated, ${accessLinksUpserted} HOME links upserted; existing custom blocks and unassigned rooms preserved).`,
       });
 
       res.json({
@@ -737,7 +1172,7 @@ router.post(
         buildingsUpserted,
         departmentsUpdated,
         accessLinksUpserted,
-        message: `Loaded ${buildingsUpserted} VVCE blocks (M/C/D/B/E/A-Block) and mapped ${departmentsUpdated} departments with intake & established years. Existing blocks were preserved.`,
+        message: `Loaded ${buildingsUpserted} VVCE blocks (M/C/D/B/E/A-Block) and mapped ${departmentsUpdated} departments. Existing blocks and legacy rooms were preserved untouched.`,
       });
     } catch (err) {
       console.error('Load VVCE blocks error:', err);
@@ -841,7 +1276,11 @@ router.post(
         warning?: string;
       }> = [];
 
-      const classrooms = allRooms.filter((r) => r.roomType === 'CLASSROOM' || r.roomType === 'SEMINAR_HALL');
+      const classrooms = allRooms.filter(
+        (r) =>
+          isRoomAutoSchedulable(r) &&
+          (r.roomType === 'CLASSROOM' || r.roomType === 'SEMINAR_HALL')
+      );
 
       // Group by department & sort by semester so same-semester sections stay on same floor
       for (const sec of scopedSections) {

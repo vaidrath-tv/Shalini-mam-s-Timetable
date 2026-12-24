@@ -205,18 +205,23 @@ export const facultyAssignments = pgTable('faculty_assignments', {
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
-// 8. Rooms & Laboratories
+// 8. Rooms & Laboratories (all campus spaces: classrooms, labs, seminar halls, offices, chambers, washrooms, etc.)
 export const rooms = pgTable('rooms', {
   id: serial('id').primaryKey(),
-  roomNumber: text('room_number').notNull().unique(),
+  roomNumber: text('room_number').notNull(), // Unique within a block (enforced by per-block unique index)
+  name: text('name').default(''),
+  buildingId: integer('building_id').references(() => buildings.id, { onDelete: 'restrict' }),
+  floorId: integer('floor_id').references(() => buildingFloors.id, { onDelete: 'restrict' }),
   building: text('building').notNull().default('Academic Block A'),
-  floor: text('floor').notNull().default('1st Floor'),
+  floor: text('floor').notNull().default('Ground Floor'),
   departmentId: integer('department_id').references(() => departments.id, { onDelete: 'set null' }),
-  roomType: text('room_type').notNull().default('CLASSROOM'), // CLASSROOM | STUDY_ROOM | COMPUTER_LAB | PHYSICS_LAB | CHEMISTRY_LAB | ELECTRONICS_LAB | SEMINAR_HALL | AUDITORIUM | SPORTS_FACILITY | OTHER
+  roomType: text('room_type').notNull().default('CLASSROOM'), // CLASSROOM | LAB | COMPUTER_LAB | FACULTY_CHAMBER | OFFICE_ROOM | HOD_CABIN | LIBRARY | SEMINAR_HALL | STAFF_ROOM | WASHROOM | OTHER (+ legacy PHYSICS_LAB, CHEMISTRY_LAB, ELECTRONICS_LAB, STUDY_ROOM, AUDITORIUM, SPORTS_FACILITY)
   capacity: integer('capacity').notNull().default(65),
   equipment: jsonb('equipment').$type<string[]>().notNull().default([]),
   labDesignation: text('lab_designation'),
   restrictions: text('restrictions'),
+  status: text('status').notNull().default('AVAILABLE'), // AVAILABLE | MAINTENANCE | UNAVAILABLE | INACTIVE
+  notes: text('notes').default(''),
   active: boolean('active').notNull().default(true),
   isDemo: boolean('is_demo').notNull().default(false),
   createdAt: timestamp('created_at').defaultNow().notNull(),
@@ -1019,6 +1024,18 @@ export const buildings = pgTable('buildings', {
   name: text('name').notNull(),
   description: text('description').default(''),
   floors: integer('floors').notNull().default(4),
+  active: boolean('active').notNull().default(true),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+// 45b. Building Floors (including Ground Floor at level_order = 0)
+export const buildingFloors = pgTable('building_floors', {
+  id: serial('id').primaryKey(),
+  buildingId: integer('building_id')
+    .references(() => buildings.id, { onDelete: 'cascade' })
+    .notNull(),
+  name: text('name').notNull(), // e.g., "Ground Floor", "1st Floor", "2nd Floor"
+  levelOrder: integer('level_order').notNull().default(0),
   active: boolean('active').notNull().default(true),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });

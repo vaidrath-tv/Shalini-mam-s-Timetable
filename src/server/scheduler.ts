@@ -1,3 +1,10 @@
+import {
+  getSpaceTypeLabel,
+  isAutoSchedulableRoomType,
+  isLabSpaceType,
+  isRoomAutoSchedulable,
+} from '../lib/roomTypes.ts';
+
 export interface TimingSlotDef {
   index: number;
   label: string;
@@ -43,6 +50,7 @@ export interface SchedulerRoom {
   departmentId: number | null;
   roomType: string;
   capacity: number;
+  status?: string;
   active: boolean;
 }
 
@@ -182,46 +190,40 @@ export function isRoomTypeCompatible(
   const et = String(entryType || 'LECTURE').toUpperCase();
   const req = String(requiredRoomType || 'CLASSROOM').toUpperCase();
   const rt = String(roomType || '').toUpperCase();
+  const label = getSpaceTypeLabel(rt);
 
-  if (rt === 'STUDY_ROOM' && (et === 'LECTURE' || et === 'TUTORIAL' || et === 'LAB')) {
+  if (!isAutoSchedulableRoomType(rt)) {
     return {
       ok: false,
-      expectedLabel: et === 'LAB' ? 'Laboratory' : 'Classroom / Seminar Hall',
-      reason: `Room type STUDY ROOM is reserved for student self-study and cannot host a ${et.toLowerCase()} class.`,
+      expectedLabel: et === 'LAB' ? 'Lab' : 'Classroom / Seminar Hall',
+      reason: `Room type "${label}" cannot be picked for timetables. Only Classrooms, Labs, and Seminar Halls can be scheduled.`,
     };
   }
 
   if (et === 'LAB') {
-    if (!rt.includes('LAB')) {
-      const expected = req.includes('LAB') ? req.replace(/_/g, ' ') : 'LABORATORY';
+    if (!isLabSpaceType(rt)) {
+      const expected = isLabSpaceType(req) ? getSpaceTypeLabel(req) : 'Lab';
       return {
         ok: false,
         expectedLabel: expected,
-        reason: `Lab session requires a laboratory room (${expected}), not ${rt.replace(/_/g, ' ')}.`,
+        reason: `Lab session requires a laboratory room (${expected}), not ${label}.`,
       };
     }
-    return { ok: true, expectedLabel: req.includes('LAB') ? req.replace(/_/g, ' ') : 'LABORATORY' };
+    return { ok: true, expectedLabel: isLabSpaceType(req) ? getSpaceTypeLabel(req) : 'Lab' };
   }
 
   if (et === 'LECTURE' || et === 'TUTORIAL') {
-    if (rt.includes('LAB')) {
+    if (isLabSpaceType(rt)) {
       return {
         ok: false,
         expectedLabel: 'Classroom / Seminar Hall',
-        reason: `${et === 'TUTORIAL' ? 'Tutorial' : 'Theory lecture'} cannot be placed in a laboratory (${rt.replace(/_/g, ' ')}); choose a Classroom or Seminar Hall.`,
-      };
-    }
-    if (rt === 'SPORTS_FACILITY') {
-      return {
-        ok: false,
-        expectedLabel: 'Classroom / Seminar Hall',
-        reason: `${et === 'TUTORIAL' ? 'Tutorial' : 'Theory lecture'} cannot be placed in a Sports Facility; choose a Classroom or Seminar Hall.`,
+        reason: `${et === 'TUTORIAL' ? 'Tutorial' : 'Theory lecture'} cannot be placed in a laboratory (${label}); choose a Classroom or Seminar Hall.`,
       };
     }
     return { ok: true, expectedLabel: 'Classroom / Seminar Hall' };
   }
 
-  return { ok: true, expectedLabel: req.replace(/_/g, ' ') };
+  return { ok: true, expectedLabel: getSpaceTypeLabel(req) };
 }
 
 export function allocateFacultyAutomatically(params: {
@@ -1332,10 +1334,14 @@ export function generateConstrainedTimetable(params: {
     return contiguous.length === durationSlots ? contiguous : null;
   };
 
-  // STRICT room matching: Labs ONLY get LAB rooms, Theory/Tutorial ONLY get CLASSROOM/SEMINAR_HALL (never LAB or STUDY_ROOM), capacity >= needed
+  // STRICT room matching: ONLY active, AVAILABLE classrooms, labs, and seminar halls.
+  // Labs ONLY get LAB rooms, Theory/Tutorial ONLY get CLASSROOM/SEMINAR_HALL, capacity >= needed.
   const getMatchingRooms = (entryType: string, requiredRoomType: string, neededCapacity: number): SchedulerRoom[] => {
     const compatible = rooms.filter(
-      (r) => r.active && r.capacity >= neededCapacity && isRoomTypeCompatible(entryType, requiredRoomType, r.roomType).ok
+      (r) =>
+        isRoomAutoSchedulable(r) &&
+        r.capacity >= neededCapacity &&
+        isRoomTypeCompatible(entryType, requiredRoomType, r.roomType).ok
     );
     const exact = compatible.filter((r) => r.roomType === requiredRoomType);
     const pool = exact.length > 0 ? exact : compatible;
@@ -1355,13 +1361,15 @@ export function generateConstrainedTimetable(params: {
   };
 
   const describeMissingRoom = (entryType: string, requiredRoomType: string, neededCapacity: number, isBatch: boolean): string => {
-    const typeMatched = rooms.filter((r) => r.active && isRoomTypeCompatible(entryType, requiredRoomType, r.roomType).ok);
-    const typeLabel = entryType === 'LAB' ? (requiredRoomType.includes('LAB') ? requiredRoomType.replace(/_/g, ' ') : 'LABORATORY') : 'CLASSROOM / SEMINAR HALL';
+    const typeMatched = rooms.filter(
+      (r) => isRoomAutoSchedulable(r) && isRoomTypeCompatible(entryType, requiredRoomType, r.roomType).ok
+    );
+    const typeLabel = entryType === 'LAB' ? (isLabSpaceType(requiredRoomType) ? getSpaceTypeLabel(requiredRoomType) : 'LAB') : 'CLASSROOM / SEMINAR HALL';
     if (typeMatched.length === 0) {
-      return `No active ${typeLabel} exists in the campus room directory.`;
+      return `No active, available ${typeLabel} exists in the campus room directory.`;
     }
     const maxCap = Math.max(...typeMatched.map((r) => r.capacity));
-    return `No active ${typeLabel} has capacity >= ${neededCapacity} (${isBatch ? 'lab batch size' : 'section size'}; largest matching room holds ${maxCap}).`;
+    return `No active, available ${typeLabel} has capacity >= ${neededCapacity} (${isBatch ? 'lab batch size' : 'section size'}; largest matching room holds ${maxCap}).`;
   };
 
   const roomLookup = new Map(rooms.map((r) => [r.id, r]));
@@ -1413,7 +1421,12 @@ export function generateConstrainedTimetable(params: {
   const homeClassrooms = getMatchingRooms('LECTURE', 'CLASSROOM', section.studentCount);
   const explicitHomeRoom =
     section.homeRoomId != null
-      ? rooms.find((r) => r.id === section.homeRoomId && r.active)
+      ? rooms.find(
+          (r) =>
+            r.id === section.homeRoomId &&
+            isRoomAutoSchedulable(r) &&
+            isRoomTypeCompatible('LECTURE', 'CLASSROOM', r.roomType).ok
+        )
       : null;
   const homeRoomId = explicitHomeRoom?.id ?? homeClassrooms[0]?.id ?? null;
 

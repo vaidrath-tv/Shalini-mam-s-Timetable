@@ -10,6 +10,8 @@ import {
   facultyProfiles,
   facultyAssignments,
   facultyRoomAllocations,
+  buildings,
+  buildingFloors,
   rooms,
   timingConfigs,
   timetableVersions,
@@ -124,6 +126,22 @@ import {
 } from './scheduler.ts';
 import { askCampusAssistant, type AssistantContext } from './gemini.ts';
 import { toPrivateProfilePayload, validateProfileUpdatePayload } from './profileService.ts';
+import {
+  ROOM_MANAGE_ROLES,
+  canManageRoomsAndBlocks,
+  checkDuplicateRoomNumberInBlock,
+  isRoomAutoSchedulable,
+  normalizeBuildingMatchKey,
+} from '../lib/roomTypes.ts';
+import {
+  buildUsageMapsForRooms,
+  findOrCreateFloorByName,
+  getRoomDeleteCheck,
+  isPgUniqueViolation,
+  normalizeFacilitiesInput,
+  validateRoomStatus,
+  validateSpaceType,
+} from './roomsService.ts';
 
 const router = Router();
 
@@ -1445,34 +1463,527 @@ router.delete('/subjects/:id', requireAuth, requireRoles(...ADMIN_ROLES), async 
   }
 });
 
-router.post('/rooms', requireAuth, requireRoles(...ADMIN_ROLES), async (req: AuthRequest, res: Response) => {
+router.get('/rooms', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
-    const { roomNumber, building, floor, departmentId, roomType, capacity, equipment, labDesignation, restrictions } = req.body || {};
-    if (!roomNumber?.trim()) return res.status(400).json({ error: 'Room number is required.' });
+    const buildingIdParam = req.query.buildingId ? Number(req.query.buildingId) : null;
+    const floorIdParam = req.query.floorId ? Number(req.query.floorId) : null;
+    const roomTypeParam = req.query.roomType ? String(req.query.roomType).trim().toUpperCase() : '';
+    const searchParam = req.query.search ? String(req.query.search).trim().toLowerCase() : '';
+    const unassignedOnly = String(req.query.unassignedOnly || '').toLowerCase() === 'true';
+
+    const [allRooms, allBuildings, allDepts] = await Promise.all([
+      db.select().from(rooms).orderBy(rooms.building, rooms.roomNumber),
+      db.select().from(buildings),
+      db.select().from(departments),
+    ]);
+
+    const usageMap = await buildUsageMapsForRooms(allRooms);
+    const deptMap = new Map(allDepts.map((d) => [d.id, d]));
+
+    const filtered = allRooms.filter((r) => {
+      const matchedBuilding =
+        r.buildingId != null
+          ? allBuildings.find((b) => b.id === r.buildingId) || null
+          : allBuildings.find(
+              (b) =>
+                normalizeBuildingMatchKey(b.name) === normalizeBuildingMatchKey(r.building) ||
+                normalizeBuildingMatchKey(b.code) === normalizeBuildingMatchKey(r.building)
+            ) || null;
+
+      if (unassignedOnly && matchedBuilding) return false;
+      if (buildingIdParam && (!matchedBuilding || matchedBuilding.id !== buildingIdParam)) return false;
+      if (floorIdParam && r.floorId !== floorIdParam) return false;
+      if (roomTypeParam && roomTypeParam !== 'ALL' && r.roomType.toUpperCase() !== roomTypeParam) return false;
+      if (searchParam) {
+        const hay = `${r.roomNumber} ${r.name || ''} ${r.building} ${r.floor} ${r.roomType} ${r.labDesignation || ''} ${r.notes || ''} ${(r.equipment || []).join(' ')}`.toLowerCase();
+        if (!hay.includes(searchParam)) return false;
+      }
+      return true;
+    });
+
+    const enriched = filtered.map((r) => {
+      const dept = r.departmentId ? deptMap.get(r.departmentId) || null : null;
+      return {
+        ...r,
+        departmentCode: dept?.code ?? null,
+        departmentName: dept?.name ?? null,
+        isAutoSchedulable: isRoomAutoSchedulable(r),
+        usage: usageMap.get(r.id) || {
+          timetableEntries: 0,
+          bookings: 0,
+          facultyAllocations: 0,
+          sectionHomeRooms: 0,
+          examSchedules: 0,
+          examSeatAssignments: 0,
+        },
+      };
+    });
+
+    res.json({
+      rooms: enriched,
+      canManage: canManageRoomsAndBlocks(req.authUser?.role),
+    });
+  } catch (err) {
+    console.error('List rooms error:', err);
+    res.status(500).json({ error: 'Unable to load rooms.' });
+  }
+});
+
+router.post('/rooms', requireAuth, requireRoles(...ROOM_MANAGE_ROLES), async (req: AuthRequest, res: Response) => {
+  try {
+    const {
+      roomNumber,
+      name,
+      buildingId,
+      floorId,
+      building,
+      floor,
+      departmentId,
+      roomType,
+      capacity,
+      equipment,
+      facilities,
+      labDesignation,
+      restrictions,
+      status,
+      notes,
+    } = req.body || {};
+
+    const cleanRoomNo = String(roomNumber || '').trim().toUpperCase();
+    if (!cleanRoomNo) return res.status(400).json({ error: 'Room number is required.' });
+
+    const validType = validateSpaceType(roomType || 'CLASSROOM');
+    if (!validType) {
+      return res.status(400).json({ error: 'Invalid space type selected.' });
+    }
+    const validStatus = validateRoomStatus(status || 'AVAILABLE');
+    if (!validStatus) {
+      return res.status(400).json({ error: 'Invalid room status selected.' });
+    }
+
+    const numericCap = capacity === undefined || capacity === null || capacity === '' ? 0 : Number(capacity);
+    if (!Number.isFinite(numericCap) || numericCap < 0 || numericCap > 5000) {
+      return res.status(400).json({ error: 'Capacity must be a number between 0 and 5000.' });
+    }
+
+    let resolvedBuildingId: number | null = buildingId ? Number(buildingId) : null;
+    let resolvedBuildingName = String(building || '').trim();
+    if (resolvedBuildingId !== null) {
+      const [bld] = await db.select().from(buildings).where(eq(buildings.id, resolvedBuildingId)).limit(1);
+      if (!bld) return res.status(404).json({ error: 'Selected block not found.' });
+      resolvedBuildingName = bld.name;
+    } else if (!resolvedBuildingName) {
+      return res.status(400).json({ error: 'Block / building is required.' });
+    } else {
+      // Exact-match existing building if admin supplied matching name/code
+      const allBlds = await db.select().from(buildings);
+      const matched = allBlds.find(
+        (b) =>
+          normalizeBuildingMatchKey(b.name) === normalizeBuildingMatchKey(resolvedBuildingName) ||
+          normalizeBuildingMatchKey(b.code) === normalizeBuildingMatchKey(resolvedBuildingName)
+      );
+      if (matched) {
+        resolvedBuildingId = matched.id;
+        resolvedBuildingName = matched.name;
+      }
+    }
+
+    let resolvedFloorId: number | null = floorId ? Number(floorId) : null;
+    let resolvedFloorName = String(floor || 'Ground Floor').trim() || 'Ground Floor';
+    if (resolvedFloorId !== null) {
+      const [fl] = await db.select().from(buildingFloors).where(eq(buildingFloors.id, resolvedFloorId)).limit(1);
+      if (!fl) return res.status(404).json({ error: 'Selected floor not found.' });
+      if (resolvedBuildingId !== null && fl.buildingId !== resolvedBuildingId) {
+        return res.status(400).json({ error: 'Selected floor does not belong to the selected block.' });
+      }
+      resolvedFloorName = fl.name;
+    } else if (resolvedBuildingId !== null) {
+      const fl = await findOrCreateFloorByName(resolvedBuildingId, resolvedFloorName);
+      resolvedFloorId = fl.id;
+      resolvedFloorName = fl.name;
+    }
+
+    // Per-block room number uniqueness check (case-insensitive)
+    const allRooms = await db.select().from(rooms);
+    const dupCheck = checkDuplicateRoomNumberInBlock(allRooms, {
+      roomNumber: cleanRoomNo,
+      buildingId: resolvedBuildingId,
+      building: resolvedBuildingName,
+    });
+    if (dupCheck.duplicate) {
+      return res.status(409).json({
+        error: `Room number "${cleanRoomNo}" already exists in ${resolvedBuildingName}. Room numbers must be unique within a block.`,
+      });
+    }
+
+    const cleanFacilities = normalizeFacilitiesInput(facilities ?? equipment);
+    const resolvedDeptId = departmentId !== undefined && departmentId !== null && departmentId !== '' ? Number(departmentId) : null;
+    if (resolvedDeptId !== null && (!Number.isInteger(resolvedDeptId) || resolvedDeptId <= 0)) {
+      return res.status(400).json({ error: 'Invalid department selected.' });
+    }
+
     const [created] = await db
       .insert(rooms)
       .values({
-        roomNumber: roomNumber.trim().toUpperCase(),
-        building: String(building || 'Main Academic Block').trim(),
-        floor: String(floor || '1st Floor').trim(),
-        departmentId: departmentId ? Number(departmentId) : null,
-        roomType: roomType || 'CLASSROOM',
-        capacity: Number(capacity) || 60,
-        equipment: Array.isArray(equipment)
-          ? equipment
-          : String(equipment || '')
-              .split(',')
-              .map((s) => s.trim())
-              .filter(Boolean),
-        labDesignation: labDesignation || null,
-        restrictions: restrictions || null,
+        roomNumber: cleanRoomNo,
+        name: String(name || '').trim(),
+        buildingId: resolvedBuildingId,
+        floorId: resolvedFloorId,
+        building: resolvedBuildingName,
+        floor: resolvedFloorName,
+        departmentId: resolvedDeptId,
+        roomType: validType,
+        capacity: Math.floor(numericCap),
+        equipment: cleanFacilities,
+        labDesignation: labDesignation ? String(labDesignation).trim() : null,
+        restrictions: restrictions ? String(restrictions).trim() : null,
+        status: validStatus,
+        notes: String(notes || '').trim(),
+        active: validStatus !== 'INACTIVE',
         isDemo: false,
       })
       .returning();
-    res.status(201).json(created);
+
+    await db.insert(auditLogs).values({
+      actorId: req.authUser!.id,
+      actorEmail: req.authUser!.email,
+      actorRole: req.authUser!.role,
+      action: 'CREATE_ROOM',
+      entityType: 'room',
+      entityId: String(created.id),
+      afterState: created as unknown as Record<string, unknown>,
+      summary: `Created space ${created.roomNumber}${created.name ? ` (${created.name})` : ''} [${created.roomType}] in ${created.building}, ${created.floor}.`,
+    });
+
+    res.status(201).json({ ...created, isAutoSchedulable: isRoomAutoSchedulable(created) });
   } catch (err) {
+    if (isPgUniqueViolation(err)) {
+      return res.status(409).json({ error: 'A room with this number already exists in the selected block.' });
+    }
     console.error('Create room error:', err);
-    res.status(400).json({ error: 'Failed to create room. Ensure room number is unique.' });
+    res.status(400).json({ error: 'Failed to create room. Ensure room number is unique within this block.' });
+  }
+});
+
+router.patch('/rooms/:id', requireAuth, requireRoles(...ROOM_MANAGE_ROLES), async (req: AuthRequest, res: Response) => {
+  try {
+    const roomId = Number(req.params.id);
+    if (!Number.isInteger(roomId) || roomId <= 0) {
+      return res.status(400).json({ error: 'Invalid room ID.' });
+    }
+    const [existing] = await db.select().from(rooms).where(eq(rooms.id, roomId)).limit(1);
+    if (!existing) {
+      return res.status(404).json({ error: 'Room / space not found.' });
+    }
+
+    const {
+      roomNumber,
+      name,
+      buildingId,
+      floorId,
+      building,
+      floor,
+      departmentId,
+      roomType,
+      capacity,
+      equipment,
+      facilities,
+      labDesignation,
+      restrictions,
+      status,
+      notes,
+      active,
+    } = req.body || {};
+
+    const nextRoomNumber = roomNumber !== undefined ? String(roomNumber || '').trim().toUpperCase() : existing.roomNumber;
+    if (!nextRoomNumber) {
+      return res.status(400).json({ error: 'Room number cannot be empty.' });
+    }
+
+    let nextBuildingId = existing.buildingId;
+    let nextBuildingName = existing.building;
+    if (buildingId !== undefined) {
+      if (buildingId === null || buildingId === '') {
+        nextBuildingId = null;
+        if (building !== undefined && String(building).trim()) {
+          nextBuildingName = String(building).trim();
+        }
+      } else {
+        const parsedBid = Number(buildingId);
+        const [bld] = await db.select().from(buildings).where(eq(buildings.id, parsedBid)).limit(1);
+        if (!bld) return res.status(404).json({ error: 'Target block not found.' });
+        nextBuildingId = bld.id;
+        nextBuildingName = bld.name;
+      }
+    } else if (building !== undefined && String(building).trim()) {
+      nextBuildingName = String(building).trim();
+    }
+
+    let nextFloorId = existing.floorId;
+    let nextFloorName = existing.floor;
+    if (floorId !== undefined && floorId !== null && floorId !== '') {
+      const parsedFid = Number(floorId);
+      const [fl] = await db.select().from(buildingFloors).where(eq(buildingFloors.id, parsedFid)).limit(1);
+      if (!fl) return res.status(404).json({ error: 'Target floor not found.' });
+      if (nextBuildingId !== null && fl.buildingId !== nextBuildingId) {
+        return res.status(400).json({ error: 'Selected floor does not belong to the target block.' });
+      }
+      nextFloorId = fl.id;
+      nextFloorName = fl.name;
+    } else if (floor !== undefined && String(floor).trim()) {
+      nextFloorName = String(floor).trim();
+      if (nextBuildingId !== null) {
+        const fl = await findOrCreateFloorByName(nextBuildingId, nextFloorName);
+        nextFloorId = fl.id;
+        nextFloorName = fl.name;
+      } else {
+        nextFloorId = null;
+      }
+    } else if (nextBuildingId !== existing.buildingId && nextBuildingId !== null) {
+      // Moving to a new block without specifying floorId: match or create same floor name in new block
+      const fl = await findOrCreateFloorByName(nextBuildingId, nextFloorName || 'Ground Floor');
+      nextFloorId = fl.id;
+      nextFloorName = fl.name;
+    }
+
+    let nextRoomType = existing.roomType;
+    if (roomType !== undefined) {
+      const validType = validateSpaceType(roomType);
+      if (!validType) return res.status(400).json({ error: 'Invalid space type selected.' });
+      nextRoomType = validType;
+    }
+
+    let nextStatus = existing.status || 'AVAILABLE';
+    if (status !== undefined) {
+      const validStatus = validateRoomStatus(status);
+      if (!validStatus) return res.status(400).json({ error: 'Invalid room status selected.' });
+      nextStatus = validStatus;
+    }
+
+    let nextCapacity = existing.capacity;
+    if (capacity !== undefined) {
+      const parsedCap = Number(capacity);
+      if (!Number.isFinite(parsedCap) || parsedCap < 0 || parsedCap > 5000) {
+        return res.status(400).json({ error: 'Capacity must be a number between 0 and 5000.' });
+      }
+      nextCapacity = Math.floor(parsedCap);
+    }
+
+    let nextDeptId = existing.departmentId;
+    if (departmentId !== undefined) {
+      nextDeptId = departmentId === null || departmentId === '' ? null : Number(departmentId);
+      if (nextDeptId !== null && (!Number.isInteger(nextDeptId) || nextDeptId <= 0)) {
+        return res.status(400).json({ error: 'Invalid department selected.' });
+      }
+    }
+
+    // Per-block uniqueness validation
+    const allRooms = await db.select().from(rooms);
+    const dupCheck = checkDuplicateRoomNumberInBlock(
+      allRooms,
+      {
+        roomNumber: nextRoomNumber,
+        buildingId: nextBuildingId,
+        building: nextBuildingName,
+      },
+      roomId
+    );
+    if (dupCheck.duplicate) {
+      return res.status(409).json({
+        error: `Room number "${nextRoomNumber}" already exists in ${nextBuildingName}. Room numbers must be unique within a block.`,
+      });
+    }
+
+    const nextActive =
+      active !== undefined
+        ? Boolean(active)
+        : status !== undefined
+        ? nextStatus !== 'INACTIVE'
+        : existing.active;
+
+    const [updated] = await db
+      .update(rooms)
+      .set({
+        roomNumber: nextRoomNumber,
+        name: name !== undefined ? String(name || '').trim() : existing.name,
+        buildingId: nextBuildingId,
+        floorId: nextFloorId,
+        building: nextBuildingName,
+        floor: nextFloorName,
+        departmentId: nextDeptId,
+        roomType: nextRoomType,
+        capacity: nextCapacity,
+        equipment: facilities !== undefined || equipment !== undefined
+          ? normalizeFacilitiesInput(facilities ?? equipment)
+          : existing.equipment,
+        labDesignation: labDesignation !== undefined ? (labDesignation ? String(labDesignation).trim() : null) : existing.labDesignation,
+        restrictions: restrictions !== undefined ? (restrictions ? String(restrictions).trim() : null) : existing.restrictions,
+        status: nextStatus,
+        notes: notes !== undefined ? String(notes || '').trim() : existing.notes,
+        active: nextActive,
+      })
+      .where(eq(rooms.id, roomId))
+      .returning();
+
+    await db.insert(auditLogs).values({
+      actorId: req.authUser!.id,
+      actorEmail: req.authUser!.email,
+      actorRole: req.authUser!.role,
+      action: 'UPDATE_ROOM',
+      entityType: 'room',
+      entityId: String(roomId),
+      beforeState: existing as unknown as Record<string, unknown>,
+      afterState: updated as unknown as Record<string, unknown>,
+      summary: `Updated space ${updated.roomNumber} (${updated.building}, ${updated.floor}, ${updated.roomType}).`,
+    });
+
+    res.json({ ...updated, isAutoSchedulable: isRoomAutoSchedulable(updated) });
+  } catch (err) {
+    if (isPgUniqueViolation(err)) {
+      return res.status(409).json({ error: 'Another space in this block already uses this room number.' });
+    }
+    console.error('Update room error:', err);
+    res.status(500).json({ error: 'Unable to update space.' });
+  }
+});
+
+router.delete('/rooms/:id', requireAuth, requireRoles(...ROOM_MANAGE_ROLES), async (req: AuthRequest, res: Response) => {
+  try {
+    const roomId = Number(req.params.id);
+    if (!Number.isInteger(roomId) || roomId <= 0) {
+      return res.status(400).json({ error: 'Invalid room ID.' });
+    }
+    const check = await getRoomDeleteCheck(roomId);
+    if (!check.room) {
+      return res.status(404).json({ error: 'Room / space not found.' });
+    }
+    if (check.blockers.blocked) {
+      return res.status(409).json({
+        error: `Cannot delete "${check.room.roomNumber}" because it is currently used by ${check.blockers.summary}. Reassign or remove those references first.`,
+        blockers: check.blockers.items,
+        counts: check.counts,
+      });
+    }
+
+    await db.delete(rooms).where(eq(rooms.id, roomId));
+
+    await db.insert(auditLogs).values({
+      actorId: req.authUser!.id,
+      actorEmail: req.authUser!.email,
+      actorRole: req.authUser!.role,
+      action: 'DELETE_ROOM',
+      entityType: 'room',
+      entityId: String(roomId),
+      beforeState: check.room as unknown as Record<string, unknown>,
+      summary: `Deleted unused space ${check.room.roomNumber} (${check.room.building}, ${check.room.floor}).`,
+    });
+
+    res.json({ deleted: true, id: roomId, roomNumber: check.room.roomNumber });
+  } catch (err) {
+    console.error('Delete room error:', err);
+    res.status(500).json({ error: 'Unable to delete space.' });
+  }
+});
+
+router.post('/rooms/assign-block', requireAuth, requireRoles(...ROOM_MANAGE_ROLES), async (req: AuthRequest, res: Response) => {
+  try {
+    const { roomIds, buildingId, floorId } = req.body || {};
+    const validRoomIds = Array.isArray(roomIds)
+      ? Array.from(new Set(roomIds.map(Number).filter((id) => Number.isInteger(id) && id > 0)))
+      : [];
+    const targetBuildingId = Number(buildingId);
+
+    if (validRoomIds.length === 0 || !Number.isInteger(targetBuildingId) || targetBuildingId <= 0) {
+      return res.status(400).json({ error: 'Select at least one room and a target block.' });
+    }
+
+    const [targetBuilding] = await db.select().from(buildings).where(eq(buildings.id, targetBuildingId)).limit(1);
+    if (!targetBuilding) return res.status(404).json({ error: 'Target block not found.' });
+
+    let explicitFloor: typeof buildingFloors.$inferSelect | null = null;
+    if (floorId !== undefined && floorId !== null && floorId !== '') {
+      const [fl] = await db
+        .select()
+        .from(buildingFloors)
+        .where(and(eq(buildingFloors.id, Number(floorId)), eq(buildingFloors.buildingId, targetBuildingId)))
+        .limit(1);
+      if (!fl) return res.status(404).json({ error: 'Selected floor not found in target block.' });
+      explicitFloor = fl;
+    }
+
+    const allRooms = await db.select().from(rooms);
+    const roomById = new Map(allRooms.map((r) => [r.id, r]));
+    const updatedRooms: typeof rooms.$inferSelect[] = [];
+    const conflicts: string[] = [];
+
+    // Validate all targets before mutating
+    const workingRooms = [...allRooms];
+    for (const rid of validRoomIds) {
+      const r = roomById.get(rid);
+      if (!r) {
+        conflicts.push(`Room #${rid} not found`);
+        continue;
+      }
+      const dup = checkDuplicateRoomNumberInBlock(
+        workingRooms,
+        { roomNumber: r.roomNumber, buildingId: targetBuilding.id, building: targetBuilding.name },
+        r.id
+      );
+      if (dup.duplicate) {
+        conflicts.push(`${r.roomNumber} (already exists in ${targetBuilding.name})`);
+        continue;
+      }
+      const idx = workingRooms.findIndex((x) => x.id === r.id);
+      if (idx >= 0) {
+        workingRooms[idx] = { ...workingRooms[idx], buildingId: targetBuilding.id, building: targetBuilding.name };
+      }
+    }
+
+    if (conflicts.length > 0) {
+      return res.status(409).json({
+        error: `Cannot assign room(s) due to duplicate room numbers in ${targetBuilding.name}: ${conflicts.join(', ')}. Rename conflicting rooms first.`,
+        conflicts,
+      });
+    }
+
+    for (const rid of validRoomIds) {
+      const r = roomById.get(rid);
+      if (!r) continue;
+      const targetFloor = explicitFloor || (await findOrCreateFloorByName(targetBuilding.id, r.floor || 'Ground Floor'));
+      const [updated] = await db
+        .update(rooms)
+        .set({
+          buildingId: targetBuilding.id,
+          building: targetBuilding.name,
+          floorId: targetFloor.id,
+          floor: targetFloor.name,
+        })
+        .where(eq(rooms.id, rid))
+        .returning();
+      updatedRooms.push(updated);
+    }
+
+    await db.insert(auditLogs).values({
+      actorId: req.authUser!.id,
+      actorEmail: req.authUser!.email,
+      actorRole: req.authUser!.role,
+      action: 'ASSIGN_ROOMS_TO_BLOCK',
+      entityType: 'building',
+      entityId: String(targetBuilding.id),
+      summary: `Assigned ${updatedRooms.length} legacy/unassigned room(s) (${updatedRooms.map((r) => r.roomNumber).join(', ')}) to ${targetBuilding.name}.`,
+    });
+
+    res.json({
+      assignedCount: updatedRooms.length,
+      rooms: updatedRooms,
+      targetBuilding,
+    });
+  } catch (err) {
+    if (isPgUniqueViolation(err)) {
+      return res.status(409).json({ error: 'Duplicate room number detected in the target block.' });
+    }
+    console.error('Assign rooms to block error:', err);
+    res.status(500).json({ error: 'Unable to assign rooms to block.' });
   }
 });
 

@@ -243,6 +243,21 @@ export interface Department {
   isDemo: boolean;
 }
 
+export interface BuildingFloorItem {
+  id: number;
+  buildingId: number;
+  name: string;
+  levelOrder: number;
+  active: boolean;
+  roomCount?: number;
+}
+
+export interface UnassignedRoomGroup {
+  buildingName: string;
+  roomCount: number;
+  rooms: Room[];
+}
+
 export interface BuildingItem {
   id: number;
   code: string;
@@ -251,6 +266,8 @@ export interface BuildingItem {
   floors: number;
   roomCount?: number;
   active: boolean;
+  floorsList?: BuildingFloorItem[];
+  homeDepartmentIds?: number[];
   departments?: Array<{ departmentId: number; departmentCode: string; departmentName: string; accessType: string }>;
 }
 
@@ -325,18 +342,36 @@ export interface FacultyProfile {
   assignedRoom?: FacultyRoomSummary | null;
 }
 
+export interface RoomUsageCounts {
+  timetableEntries: number;
+  bookings: number;
+  facultyAllocations: number;
+  sectionHomeRooms: number;
+  examSchedules: number;
+  examSeatAssignments: number;
+}
+
 export interface Room {
   id: number;
   roomNumber: string;
+  name?: string | null;
+  buildingId?: number | null;
+  floorId?: number | null;
   building: string;
   floor: string;
   departmentId: number | null;
+  departmentCode?: string | null;
+  departmentName?: string | null;
   roomType: string;
   capacity: number;
   equipment: string[];
   labDesignation: string | null;
   restrictions: string | null;
+  status?: string;
+  notes?: string | null;
   active: boolean;
+  isAutoSchedulable?: boolean;
+  usage?: RoomUsageCounts;
 }
 
 export interface TimingSlot {

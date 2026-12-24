@@ -679,6 +679,25 @@ ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "specialization" text;
 ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "experience_years" double precision;
 ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "joining_date" text;
 ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "bio" text;
+
+-- Migration 006: Building floors & enhanced Rooms & Labs fields (safe, preserves all existing data)
+CREATE TABLE IF NOT EXISTS "building_floors" (
+  "id" serial PRIMARY KEY NOT NULL,
+  "building_id" integer NOT NULL REFERENCES "buildings"("id") ON DELETE cascade,
+  "name" text NOT NULL,
+  "level_order" integer DEFAULT 0 NOT NULL,
+  "active" boolean DEFAULT true NOT NULL,
+  "created_at" timestamp DEFAULT now() NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS "uq_building_floors_building_name"
+  ON "building_floors" ("building_id", LOWER(TRIM("name")));
+
+ALTER TABLE "rooms" ADD COLUMN IF NOT EXISTS "name" text DEFAULT '';
+ALTER TABLE "rooms" ADD COLUMN IF NOT EXISTS "building_id" integer REFERENCES "buildings"("id") ON DELETE restrict;
+ALTER TABLE "rooms" ADD COLUMN IF NOT EXISTS "floor_id" integer REFERENCES "building_floors"("id") ON DELETE restrict;
+ALTER TABLE "rooms" ADD COLUMN IF NOT EXISTS "status" text DEFAULT 'AVAILABLE' NOT NULL;
+ALTER TABLE "rooms" ADD COLUMN IF NOT EXISTS "notes" text DEFAULT '';
 `;
 
 export async function ensureLocalSchemaReady(): Promise<void> {
@@ -699,6 +718,7 @@ export async function ensureLocalSchemaReady(): Promise<void> {
         }
         await pool.query(EXTENDED_TABLES_SQL);
         await ensureSafeIdentifierUniqueIndexes((sqlText) => pool.query(sqlText));
+        await ensureSafeRoomAndFloorMigrations((sqlText, params) => pool.query(sqlText, params));
         return;
       }
       const client = getPgliteClient();
@@ -717,6 +737,10 @@ export async function ensureLocalSchemaReady(): Promise<void> {
       await client.exec(EXTENDED_TABLES_SQL);
       await ensureSafeIdentifierUniqueIndexes(async (sqlText) => {
         const res = await client.query<Record<string, unknown>>(sqlText);
+        return { rows: res.rows || [] };
+      });
+      await ensureSafeRoomAndFloorMigrations(async (sqlText, params) => {
+        const res = await client.query<Record<string, unknown>>(sqlText, params);
         return { rows: res.rows || [] };
       });
     })().catch((err) => {
@@ -761,6 +785,176 @@ async function ensureSafeIdentifierUniqueIndexes(
     } catch (err) {
       console.warn(`[db] Could not verify/create unique index for ${check.name}:`, err instanceof Error ? err.message : err);
     }
+  }
+}
+
+function formatDefaultFloorName(levelOrder: number): string {
+  if (levelOrder === 0) return 'Ground Floor';
+  const mod100 = levelOrder % 100;
+  let suffix = 'th';
+  if (mod100 < 11 || mod100 > 13) {
+    if (levelOrder % 10 === 1) suffix = 'st';
+    else if (levelOrder % 10 === 2) suffix = 'nd';
+    else if (levelOrder % 10 === 3) suffix = 'rd';
+  }
+  return `${levelOrder}${suffix} Floor`;
+}
+
+function parseDefaultFloorOrder(name: string): number {
+  const raw = String(name || '').trim().toLowerCase();
+  if (!raw || raw === 'g' || raw === 'gf' || raw.includes('ground')) return 0;
+  if (raw.includes('basement')) {
+    const m = raw.match(/(\d+)/);
+    return m ? -Number(m[1]) : -1;
+  }
+  if (raw.includes('outdoor') || raw.includes('terrace') || raw.includes('roof')) return 99;
+  const m = raw.match(/(-?\d+)/);
+  return m ? Number(m[1]) : 0;
+}
+
+async function ensureSafeRoomAndFloorMigrations(
+  runQuery: (sqlText: string, params?: unknown[]) => Promise<{ rows: Array<Record<string, unknown>> }>
+): Promise<void> {
+  try {
+    // 1. Drop legacy global unique constraint on rooms(room_number) so room numbers are unique per block
+    const constraintRes = await runQuery(`
+      SELECT con.conname AS constraint_name
+      FROM pg_constraint con
+      JOIN pg_class rel ON rel.oid = con.conrelid
+      JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
+      WHERE nsp.nspname = 'public'
+        AND rel.relname = 'rooms'
+        AND con.contype = 'u'
+        AND pg_get_constraintdef(con.oid) ~* '^UNIQUE \\("?room_number"?\\)$'
+    `);
+    for (const row of constraintRes.rows) {
+      const cname = String(row.constraint_name || '').replace(/"/g, '""');
+      if (cname) {
+        await runQuery(`ALTER TABLE "rooms" DROP CONSTRAINT IF EXISTS "${cname}"`);
+      }
+    }
+
+    const indexRes = await runQuery(`
+      SELECT indexname
+      FROM pg_indexes
+      WHERE schemaname = 'public'
+        AND tablename = 'rooms'
+        AND indexdef ~* '^CREATE UNIQUE INDEX .* ON .*\\("?room_number"?\\)$'
+    `);
+    for (const row of indexRes.rows) {
+      const iname = String(row.indexname || '').replace(/"/g, '""');
+      if (iname) {
+        await runQuery(`DROP INDEX IF EXISTS "${iname}"`);
+      }
+    }
+  } catch (err) {
+    console.warn('[db] Could not drop legacy global rooms.room_number unique constraint:', err instanceof Error ? err.message : err);
+  }
+
+  try {
+    // 2. Backfill building_id ONLY for rooms that exact-match an existing building name/code.
+    // Unmatched legacy rooms (e.g. "Innovation & AI Block") are intentionally left unassigned (building_id = NULL)
+    // so admins can assign them explicitly without moving data automatically.
+    await runQuery(`
+      UPDATE "rooms" r
+      SET "building_id" = b."id"
+      FROM "buildings" b
+      WHERE r."building_id" IS NULL
+        AND (
+          LOWER(TRIM(r."building")) = LOWER(TRIM(b."name"))
+          OR LOWER(TRIM(r."building")) = LOWER(TRIM(b."code"))
+        )
+    `);
+  } catch (err) {
+    console.warn('[db] Could not backfill rooms.building_id for exact-matching buildings:', err instanceof Error ? err.message : err);
+  }
+
+  try {
+    // 3. Seed default floors (including Ground Floor at level_order = 0) for buildings that have zero rows in building_floors
+    const bRes = await runQuery(`SELECT "id", "floors" FROM "buildings"`);
+    for (const b of bRes.rows) {
+      const buildingId = Number(b.id);
+      const floorsCount = Math.max(1, Number(b.floors || 1));
+      const existingRes = await runQuery(
+        `SELECT COUNT(*)::int AS cnt FROM "building_floors" WHERE "building_id" = $1`,
+        [buildingId]
+      );
+      const cnt = Number(existingRes.rows[0]?.cnt || 0);
+      if (cnt === 0) {
+        for (let level = 0; level < floorsCount; level++) {
+          const fname = formatDefaultFloorName(level);
+          await runQuery(
+            `INSERT INTO "building_floors" ("building_id", "name", "level_order", "active")
+             VALUES ($1, $2, $3, true)
+             ON CONFLICT DO NOTHING`,
+            [buildingId, fname, level]
+          );
+        }
+      }
+    }
+
+    // Ensure every room already linked to a building has a matching building_floors row and floor_id
+    const unlinkedRoomsRes = await runQuery(
+      `SELECT "id", "building_id", "floor" FROM "rooms" WHERE "building_id" IS NOT NULL AND "floor_id" IS NULL`
+    );
+    for (const r of unlinkedRoomsRes.rows) {
+      const roomId = Number(r.id);
+      const buildingId = Number(r.building_id);
+      const floorName = String(r.floor || 'Ground Floor').trim() || 'Ground Floor';
+      const found = await runQuery(
+        `SELECT "id" FROM "building_floors" WHERE "building_id" = $1 AND LOWER(TRIM("name")) = LOWER(TRIM($2)) LIMIT 1`,
+        [buildingId, floorName]
+      );
+      let floorId = found.rows[0]?.id ? Number(found.rows[0].id) : null;
+      if (!floorId) {
+        const levelOrder = parseDefaultFloorOrder(floorName);
+        const inserted = await runQuery(
+          `INSERT INTO "building_floors" ("building_id", "name", "level_order", "active")
+           VALUES ($1, $2, $3, true)
+           ON CONFLICT DO NOTHING
+           RETURNING "id"`,
+          [buildingId, floorName, levelOrder]
+        );
+        if (inserted.rows[0]?.id) {
+          floorId = Number(inserted.rows[0].id);
+        } else {
+          const retry = await runQuery(
+            `SELECT "id" FROM "building_floors" WHERE "building_id" = $1 AND LOWER(TRIM("name")) = LOWER(TRIM($2)) LIMIT 1`,
+            [buildingId, floorName]
+          );
+          floorId = retry.rows[0]?.id ? Number(retry.rows[0].id) : null;
+        }
+      }
+      if (floorId) {
+        await runQuery(`UPDATE "rooms" SET "floor_id" = $1 WHERE "id" = $2`, [floorId, roomId]);
+      }
+    }
+  } catch (err) {
+    console.warn('[db] Could not seed building_floors or backfill rooms.floor_id:', err instanceof Error ? err.message : err);
+  }
+
+  try {
+    // 4. Create per-block unique index for room numbers after verifying no intra-block duplicates exist
+    const dupRes = await runQuery(`
+      SELECT COALESCE("building_id"::text, LOWER(TRIM("building"))) AS block_key,
+             LOWER(TRIM("room_number")) AS room_key,
+             COUNT(*)::int AS cnt
+      FROM "rooms"
+      GROUP BY 1, 2
+      HAVING COUNT(*) > 1
+    `);
+    if (dupRes.rows && dupRes.rows.length > 0) {
+      console.warn(
+        `[db] Duplicate room numbers within the same block detected (${dupRes.rows.length} group(s)). Skipping per-block unique index creation; no rooms were modified or deleted.`
+      );
+      return;
+    }
+    await runQuery(`
+      CREATE UNIQUE INDEX IF NOT EXISTS "uq_rooms_block_room_number_norm"
+      ON "rooms" (COALESCE("building_id"::text, LOWER(TRIM("building"))), LOWER(TRIM("room_number")))
+    `);
+  } catch (err) {
+    console.warn('[db] Could not verify/create per-block unique index on rooms:', err instanceof Error ? err.message : err);
   }
 }
 
