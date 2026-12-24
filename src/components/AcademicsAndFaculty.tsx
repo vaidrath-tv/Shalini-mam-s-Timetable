@@ -652,6 +652,21 @@ export const AcademicsAndFaculty: React.FC<AcademicsAndFacultyProps> = ({
     }
   };
 
+  const loadBuildings = async () => {
+    try {
+      const res = await apiFetch<{ buildings: BuildingItem[] }>('/api/buildings');
+      setBuildingsList(res.buildings || []);
+    } catch {
+      // ignore if buildings not yet fetched
+    }
+  };
+
+  useEffect(() => {
+    if (view === 'rooms') {
+      void loadBuildings();
+    }
+  }, [view]);
+
   const roomOccupancyMap = useMemo(() => {
     const map = new Map<number, number>();
     for (const e of entries) {
@@ -1528,21 +1543,6 @@ export const AcademicsAndFaculty: React.FC<AcademicsAndFacultyProps> = ({
   // =========================================================================
   // VIEW 2: ROOMS & LABORATORIES
   // =========================================================================
-  const loadBuildings = async () => {
-    try {
-      const res = await apiFetch<{ buildings: BuildingItem[] }>('/api/buildings');
-      setBuildingsList(res.buildings || []);
-    } catch {
-      // ignore if buildings not yet fetched
-    }
-  };
-
-  useEffect(() => {
-    if (view === 'rooms') {
-      void loadBuildings();
-    }
-  }, [view]);
-
   const handleLoadVvceBlocks = async () => {
     setLoadingVvceBlocks(true);
     setError(null);
