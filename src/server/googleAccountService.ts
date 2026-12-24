@@ -87,28 +87,28 @@ export function parseStudentInstitutionalEmail(email: string | null | undefined)
   const localPart = clean.slice(0, clean.indexOf('@'));
   const branchMapping = STUDENT_BRANCH_CODE_MAP.get(rawBranch);
 
-  if (!branchMapping) {
-    return {
-      matched: false,
-      isStudentPattern: false,
-      status: 'UNKNOWN_BRANCH',
-      reason: `Unknown branch code "${rawBranch}". Sent for admin review.`,
-      prn: null,
-      joiningYear: null,
-      academicYear: null,
-      branchCode: rawBranch,
-      departmentCode: null,
-      branchLabel: null,
-      suggestedBatch: null,
-      suggestedBranch: null,
-      suggestedSerial: null,
-      verified: false,
-    };
-  }
-
   const yy = Number(yyStr);
   const joiningYear = yy <= 49 ? 2000 + yy : 1900 + yy;
   const academicYear = `${joiningYear}-${String(joiningYear + 1).slice(-2)}`;
+
+  if (!branchMapping) {
+    return {
+      matched: false,
+      isStudentPattern: true,
+      status: 'UNKNOWN_BRANCH',
+      reason: `Unknown branch code "${rawBranch}". Branch left blank for admin assignment.`,
+      prn: localPart,
+      joiningYear,
+      academicYear,
+      branchCode: rawBranch,
+      departmentCode: null,
+      branchLabel: null,
+      suggestedBatch: String(joiningYear),
+      suggestedBranch: null,
+      suggestedSerial: serial,
+      verified: false,
+    };
+  }
 
   return {
     matched: true,
@@ -215,6 +215,7 @@ export interface GoogleAccountRepo<TUser extends MinimalUserRecord = MinimalUser
       uid: string;
       fullName: string;
       avatarUrl: string | null;
+      role: 'STUDENT' | 'CR' | 'FACULTY' | 'UNASSIGNED';
       prn: string | null;
       departmentId: number | null;
       academicYear: string | null;
@@ -228,7 +229,7 @@ export interface GoogleAccountRepo<TUser extends MinimalUserRecord = MinimalUser
     email: string;
     fullName: string;
     avatarUrl: string | null;
-    role: 'STUDENT' | 'UNASSIGNED';
+    role: 'STUDENT' | 'FACULTY' | 'UNASSIGNED';
     prn: string | null;
     employeeId: null;
     departmentId: number | null;
@@ -307,18 +308,222 @@ export interface ResolveGoogleAccountResult<TUser extends MinimalUserRecord = Mi
   linkedNow: boolean;
   autoApproved: boolean;
   needsAdminReview: boolean;
+  needsBranchAssignment: boolean;
+  isBasicFaculty: boolean;
   filledFields: string[];
   suggestion: StudentEmailSuggestion | null;
 }
 
+export interface PendingMigrationPatch {
+  role: 'STUDENT' | 'CR' | 'FACULTY';
+  accountStatus: 'ACTIVE';
+  active: true;
+  prn: string | null;
+  departmentId: number | null;
+  academicYear: string | null;
+  preferences: Record<string, unknown>;
+  needsBranchAssignment: boolean;
+  isBasicFaculty: boolean;
+}
+
+/**
+ * Pure classifier for migrating accounts previously stuck in PENDING_APPROVAL due to the
+ * old Google Sign-In approval rule. Never touches rejected/disabled/suspended accounts or
+ * unapproved personal emails.
+ */
+export function classifyPendingGoogleAccount(
+  row: {
+    email: string;
+    role: string;
+    prn: string | null;
+    departmentId: number | null;
+    academicYear: string | null;
+    accountStatus: string;
+    active: boolean;
+    disabledReason?: string | null;
+    preferences: unknown;
+  },
+  resolvedDeptId: number | null,
+  nowIso = new Date().toISOString()
+): PendingMigrationPatch | null {
+  if (row.accountStatus !== 'PENDING_APPROVAL') return null;
+  if (row.disabledReason && row.disabledReason.trim()) return null;
+
+  const existingPrefs =
+    row.preferences && typeof row.preferences === 'object'
+      ? { ...(row.preferences as Record<string, unknown>) }
+      : {};
+  const existingPending =
+    existingPrefs.pendingOnboarding && typeof existingPrefs.pendingOnboarding === 'object'
+      ? (existingPrefs.pendingOnboarding as Record<string, unknown>)
+      : null;
+
+  if (existingPending?.source !== 'GOOGLE_SIGNIN') return null;
+
+  const normalizedEmail = normalizeEmailKey(row.email);
+  if (!isAllowedCollegeEmail(normalizedEmail)) return null;
+
+  // Never alter admin-assigned leadership/admin roles automatically
+  if (['SUPER_ADMIN', 'COLLEGE_ADMIN', 'DEAN', 'DEPT_ADMIN', 'HOD'].includes(row.role)) {
+    return null;
+  }
+
+  const parsed = parseStudentInstitutionalEmail(normalizedEmail);
+  const adminLocked = hasAdminEditLock(existingPrefs);
+
+  if (parsed.isStudentPattern) {
+    const keepPrn = row.prn && row.prn.trim() ? row.prn.trim() : null;
+    const nextPrn = adminLocked ? keepPrn : keepPrn || parsed.prn;
+    const nextDeptId = adminLocked
+      ? row.departmentId ?? null
+      : row.departmentId ?? (parsed.matched ? resolvedDeptId : null);
+    const nextAcademicYear = adminLocked
+      ? row.academicYear ?? null
+      : row.academicYear && row.academicYear.trim()
+      ? row.academicYear.trim()
+      : parsed.academicYear;
+    const needsBranchAssignment = nextDeptId === null;
+
+    if (existingPrefs.joiningYear == null && parsed.joiningYear != null && !adminLocked) {
+      existingPrefs.joiningYear = parsed.joiningYear;
+    }
+
+    existingPrefs.pendingOnboarding = {
+      ...existingPending,
+      isStudentPattern: true,
+      needsAdminReview: needsBranchAssignment,
+      needsBranchAssignment,
+      reviewReason: needsBranchAssignment
+        ? parsed.status === 'UNKNOWN_BRANCH'
+          ? parsed.reason
+          : `Department record "${parsed.departmentCode}" not found. Admin can assign branch.`
+        : null,
+      prn: nextPrn,
+      joiningYear: adminLocked ? existingPrefs.joiningYear ?? null : parsed.joiningYear,
+      branchCode: parsed.branchCode,
+      departmentCode: parsed.matched ? parsed.departmentCode : null,
+      branchLabel: parsed.matched ? parsed.branchLabel : null,
+      verified: !needsBranchAssignment,
+      approved: true,
+      autoApproved: true,
+      autoApprovedAt: nowIso,
+      migratedFromPendingAt: nowIso,
+    };
+
+    return {
+      role: 'STUDENT',
+      accountStatus: 'ACTIVE',
+      active: true,
+      prn: nextPrn,
+      departmentId: nextDeptId,
+      academicYear: nextAcademicYear,
+      preferences: existingPrefs,
+      needsBranchAssignment,
+      isBasicFaculty: false,
+    };
+  }
+
+  // Non-student @vvce.ac.in email -> active Faculty with BASIC unverified access ONLY
+  // (preserve existing STUDENT/CR role if already explicitly assigned)
+  const resolvedRole: 'STUDENT' | 'CR' | 'FACULTY' =
+    row.role === 'STUDENT' || row.role === 'CR' ? row.role : 'FACULTY';
+  const isBasicFaculty = resolvedRole === 'FACULTY';
+
+  if (isBasicFaculty) {
+    existingPrefs.facultyVerified = false;
+    existingPrefs.accessTier = 'BASIC_UNVERIFIED';
+  }
+  existingPrefs.pendingOnboarding = {
+    ...existingPending,
+    isStudentPattern: false,
+    needsAdminReview: isBasicFaculty,
+    needsBranchAssignment: false,
+    reviewReason: isBasicFaculty
+      ? 'Basic Faculty access only until verified by VVCE Administration.'
+      : null,
+    verified: !isBasicFaculty,
+    approved: true,
+    autoApproved: true,
+    autoApprovedAt: nowIso,
+    migratedFromPendingAt: nowIso,
+  };
+
+  return {
+    role: resolvedRole,
+    accountStatus: 'ACTIVE',
+    active: true,
+    prn: row.prn ?? null,
+    departmentId: row.departmentId ?? null,
+    academicYear: row.academicYear ?? null,
+    preferences: existingPrefs,
+    needsBranchAssignment: false,
+    isBasicFaculty,
+  };
+}
+
+/**
+ * Idempotent migration that activates legacy accounts stuck in PENDING_APPROVAL strictly
+ * because of the superseded Google Sign-In approval rule. Keeps rejected/disabled/suspended
+ * accounts blocked and never touches personal emails.
+ */
+export async function migratePendingGoogleAccounts(): Promise<{
+  scanned: number;
+  activatedStudents: number;
+  activatedBasicFaculty: number;
+}> {
+  const pendingRows = await db
+    .select()
+    .from(users)
+    .where(eq(users.accountStatus, 'PENDING_APPROVAL'));
+
+  let activatedStudents = 0;
+  let activatedBasicFaculty = 0;
+  const nowIso = new Date().toISOString();
+
+  for (const row of pendingRows) {
+    const parsed = parseStudentInstitutionalEmail(row.email);
+    const resolvedDeptId =
+      parsed.matched && parsed.departmentCode
+        ? await defaultRepo.findDepartmentIdByCode(parsed.departmentCode)
+        : null;
+    const patch = classifyPendingGoogleAccount(row, resolvedDeptId, nowIso);
+    if (!patch) continue;
+
+    await db
+      .update(users)
+      .set({
+        role: patch.role,
+        accountStatus: patch.accountStatus,
+        active: patch.active,
+        prn: patch.prn,
+        departmentId: patch.departmentId,
+        academicYear: patch.academicYear,
+        preferences: patch.preferences,
+      })
+      .where(eq(users.id, row.id));
+
+    if (patch.role === 'FACULTY') activatedBasicFaculty += 1;
+    else activatedStudents += 1;
+  }
+
+  return {
+    scanned: pendingRows.length,
+    activatedStudents,
+    activatedBasicFaculty,
+  };
+}
+
 /**
  * Resolves a server-verified Google identity against VVCE accounts:
- * - Only allows verified @vvce.ac.in institutional emails.
+ * - Any server-verified @vvce.ac.in Google account can sign in immediately.
+ * - Personal emails (e.g. @gmail.com) are blocked unless an admin has approved & linked them.
  * - Matches existing account case-insensitively by email OR derived student PRN; never creates duplicates.
  * - Blocks login if the account is already linked to a different Google uid, or if email and PRN match two different records.
- * - Fills ONLY empty fields and NEVER overwrites admin corrections, password, role, or disabled/suspended status.
- * - Valid student format + known 6-branch code + existing department is auto-approved (ACTIVE, active: true) immediately.
- * - Unknown branch codes, missing department rows, or non-student email formats remain PENDING_APPROVAL with role UNASSIGNED for admin review.
+ * - Fills ONLY empty fields and NEVER overwrites admin corrections, password, role, or disabled/rejected/suspended status.
+ * - Student-format emails become active STUDENT accounts (PRN = whole lowercase local part, joining year, branch).
+ *   Unknown branch codes or missing department records still become active STUDENT with departmentId = null for admin assignment.
+ * - Any other new @vvce.ac.in email becomes an active FACULTY account with BASIC unverified access only
+ *   (preferences.facultyVerified = false, accessTier = 'BASIC_UNVERIFIED'). Never assigns HOD, Dean, Principal, or Admin.
  */
 export async function resolveGoogleSignInAccount<TUser extends MinimalUserRecord = typeof users.$inferSelect>(
   params: {
@@ -342,10 +547,7 @@ export async function resolveGoogleSignInAccount<TUser extends MinimalUserRecord
   }
 
   const normalizedEmail = normalizeEmailKey(params.email);
-  if (!isAllowedCollegeEmail(normalizedEmail)) {
-    throw new GoogleAccountError('NON_VVCE_EMAIL', BLOCKED_PERSONAL_EMAIL_MESSAGE, 403);
-  }
-
+  const isCollegeEmail = isAllowedCollegeEmail(normalizedEmail);
   const cleanUid = params.uid.trim();
   const cleanGoogleName = typeof params.fullName === 'string' ? params.fullName.trim().slice(0, 120) : '';
   const cleanGooglePhoto =
@@ -353,11 +555,13 @@ export async function resolveGoogleSignInAccount<TUser extends MinimalUserRecord
       ? params.avatarUrl.trim().slice(0, 500)
       : null;
 
-  const parsed = parseStudentInstitutionalEmail(normalizedEmail);
+  const parsed = isCollegeEmail ? parseStudentInstitutionalEmail(normalizedEmail) : null;
 
   const existingByEmail = await repo.findByEmailIgnoreCase(normalizedEmail);
   const existingByPrn =
-    parsed.matched && parsed.prn ? await repo.findByPrnIgnoreCase(normalizeIdentifierKey(parsed.prn)) : null;
+    parsed?.isStudentPattern && parsed.prn
+      ? await repo.findByPrnIgnoreCase(normalizeIdentifierKey(parsed.prn))
+      : null;
 
   if (existingByEmail && existingByPrn && existingByEmail.id !== existingByPrn.id) {
     throw new GoogleAccountError(
@@ -365,6 +569,23 @@ export async function resolveGoogleSignInAccount<TUser extends MinimalUserRecord
       'This college email and derived PRN match two different existing accounts. Please contact VVCE Administration to review and resolve the conflict.',
       409
     );
+  }
+
+  // Rule 7: Personal emails (e.g. @gmail.com) cannot sign in unless an admin has approved and linked them.
+  if (!isCollegeEmail) {
+    const prefs =
+      existingByEmail?.preferences && typeof existingByEmail.preferences === 'object'
+        ? (existingByEmail.preferences as Record<string, unknown>)
+        : {};
+    const isAdminApprovedPersonal =
+      Boolean(existingByEmail) &&
+      existingByEmail!.active === true &&
+      existingByEmail!.accountStatus === 'ACTIVE' &&
+      (prefs.adminApprovedPersonalEmail === true || (Boolean(existingByEmail!.uid) && existingByEmail!.uid === cleanUid));
+
+    if (!isAdminApprovedPersonal) {
+      throw new GoogleAccountError('NON_VVCE_EMAIL', BLOCKED_PERSONAL_EMAIL_MESSAGE, 403);
+    }
   }
 
   const existing = existingByEmail || existingByPrn;
@@ -392,6 +613,7 @@ export async function resolveGoogleSignInAccount<TUser extends MinimalUserRecord
       uid: string;
       fullName: string;
       avatarUrl: string | null;
+      role: 'STUDENT' | 'CR' | 'FACULTY' | 'UNASSIGNED';
       prn: string | null;
       departmentId: number | null;
       academicYear: string | null;
@@ -402,6 +624,8 @@ export async function resolveGoogleSignInAccount<TUser extends MinimalUserRecord
     const filledFields: string[] = [];
     let linkedNow = false;
     let autoApproved = false;
+    let needsBranchAssignment = false;
+    let isBasicFaculty = existing.role === 'FACULTY' && (existing.preferences as Record<string, unknown> | null)?.facultyVerified === false;
 
     if (!existing.uid) {
       patch.uid = cleanUid;
@@ -416,23 +640,25 @@ export async function resolveGoogleSignInAccount<TUser extends MinimalUserRecord
       filledFields.push('avatarUrl');
     }
 
-    // Fill server-derived student fields ONLY when empty and NOT previously edited by an admin
     const existingPrefs =
       existing.preferences && typeof existing.preferences === 'object'
         ? { ...(existing.preferences as Record<string, unknown>) }
         : {};
     let prefsChanged = false;
-    if (parsed.matched && !hasAdminEditLock(existingPrefs)) {
+    let resolvedDeptId: number | null = null;
+    if (parsed?.matched && parsed.departmentCode) {
+      resolvedDeptId = await repo.findDepartmentIdByCode(parsed.departmentCode);
+    }
+
+    // Fill server-derived student fields ONLY when empty and NOT previously edited by an admin
+    if (parsed?.isStudentPattern && !hasAdminEditLock(existingPrefs)) {
       if ((!existing.prn || !existing.prn.trim()) && parsed.prn) {
         patch.prn = parsed.prn;
         filledFields.push('prn');
       }
-      if (!existing.departmentId && parsed.departmentCode) {
-        const resolvedDeptId = await repo.findDepartmentIdByCode(parsed.departmentCode);
-        if (resolvedDeptId !== null) {
-          patch.departmentId = resolvedDeptId;
-          filledFields.push('departmentId');
-        }
+      if (!existing.departmentId && resolvedDeptId !== null) {
+        patch.departmentId = resolvedDeptId;
+        filledFields.push('departmentId');
       }
       if ((!existing.academicYear || !existing.academicYear.trim()) && parsed.academicYear) {
         patch.academicYear = parsed.academicYear;
@@ -445,50 +671,59 @@ export async function resolveGoogleSignInAccount<TUser extends MinimalUserRecord
       }
     }
 
-    const existingPending =
-      existingPrefs.pendingOnboarding && typeof existingPrefs.pendingOnboarding === 'object'
-        ? (existingPrefs.pendingOnboarding as Record<string, unknown>)
-        : null;
+    // Rule 5: Auto-activate legacy PENDING_APPROVAL Google accounts using the exact same rules
+    // (never touches DISABLED / REJECTED / SUSPENDED / TRANSFERRED_OUT / PASSED_OUT accounts).
+    const migrationPatch = classifyPendingGoogleAccount(
+      {
+        email: existing.email,
+        role: existing.role,
+        prn: patch.prn ?? existing.prn,
+        departmentId: patch.departmentId ?? existing.departmentId,
+        academicYear: patch.academicYear ?? existing.academicYear,
+        accountStatus: existing.accountStatus,
+        active: existing.active,
+        disabledReason: (existing as { disabledReason?: string | null }).disabledReason ?? null,
+        preferences: existingPrefs,
+      },
+      resolvedDeptId
+    );
 
-    // Auto-approve previously pending Google student accounts so students are not stuck behind approval
-    // (never touches DISABLED/SUSPENDED/REJECTED accounts or UNASSIGNED/admin-review accounts).
-    const canAutoApprovePendingStudent =
-      existing.accountStatus === 'PENDING_APPROVAL' &&
-      existing.role === 'STUDENT' &&
-      existingPending?.source === 'GOOGLE_SIGNIN' &&
-      existingPending?.needsAdminReview !== true &&
-      parsed.matched &&
-      Boolean(existing.prn || patch.prn) &&
-      Boolean(existing.departmentId || patch.departmentId);
-
-    if (canAutoApprovePendingStudent) {
-      patch.accountStatus = 'ACTIVE';
-      patch.active = true;
-      existingPrefs.pendingOnboarding = {
-        ...existingPending,
-        needsAdminReview: false,
-        verified: true,
-        approved: true,
-        autoApproved: true,
-        autoApprovedAt: new Date().toISOString(),
-      };
-      prefsChanged = true;
+    if (migrationPatch) {
+      patch.role = migrationPatch.role;
+      patch.accountStatus = migrationPatch.accountStatus;
+      patch.active = migrationPatch.active;
+      patch.prn = migrationPatch.prn;
+      patch.departmentId = migrationPatch.departmentId;
+      patch.academicYear = migrationPatch.academicYear;
+      patch.preferences = migrationPatch.preferences;
+      needsBranchAssignment = migrationPatch.needsBranchAssignment;
+      isBasicFaculty = migrationPatch.isBasicFaculty;
+      prefsChanged = false; // already assigned patch.preferences directly
       autoApproved = true;
-    }
-
-    if (prefsChanged) {
+    } else if (prefsChanged) {
       patch.preferences = existingPrefs;
     }
 
     const updated =
       Object.keys(patch).length > 0 ? await repo.updateUser(existing.id, patch) : existing;
 
+    const updatedPrefs =
+      updated.preferences && typeof updated.preferences === 'object'
+        ? (updated.preferences as Record<string, unknown>)
+        : {};
+    const updatedPending =
+      updatedPrefs.pendingOnboarding && typeof updatedPrefs.pendingOnboarding === 'object'
+        ? (updatedPrefs.pendingOnboarding as Record<string, unknown>)
+        : null;
+
     return {
       user: updated,
       isNew: false,
       linkedNow,
       autoApproved,
-      needsAdminReview: autoApproved ? false : Boolean(existingPending?.needsAdminReview),
+      needsAdminReview: autoApproved ? needsBranchAssignment || isBasicFaculty : Boolean(updatedPending?.needsAdminReview),
+      needsBranchAssignment: needsBranchAssignment || Boolean(updatedPending?.needsBranchAssignment && !updated.departmentId),
+      isBasicFaculty,
       filledFields,
       suggestion: parsed,
     };
@@ -505,44 +740,105 @@ export async function resolveGoogleSignInAccount<TUser extends MinimalUserRecord
   }
 
   const displayName = cleanGoogleName || normalizedEmail.split('@')[0];
-  const resolvedDeptId =
-    parsed.matched && parsed.departmentCode
-      ? await repo.findDepartmentIdByCode(parsed.departmentCode)
+  const nowIso = new Date().toISOString();
+
+  // Rule 3: New student-format @vvce.ac.in email -> ACTIVE STUDENT (even if branch is unknown or dept row missing)
+  if (parsed && parsed.isStudentPattern) {
+    const resolvedDeptId =
+      parsed.matched && parsed.departmentCode
+        ? await repo.findDepartmentIdByCode(parsed.departmentCode)
+        : null;
+    const needsBranchAssignment = resolvedDeptId === null;
+    const reviewReason = needsBranchAssignment
+      ? parsed.status === 'UNKNOWN_BRANCH'
+        ? parsed.reason
+        : `Department record "${parsed.departmentCode}" not found. Branch left blank for admin assignment.`
       : null;
 
-  const isAutoDerivedStudent = parsed.matched && resolvedDeptId !== null;
-  const reviewReason = !parsed.matched
-    ? parsed.reason
-    : resolvedDeptId === null
-    ? `Department record "${parsed.departmentCode}" not found. Admin review required.`
-    : null;
+    const preferences: Record<string, unknown> = {
+      joiningYear: parsed.joiningYear,
+      pendingOnboarding: {
+        isStudentPattern: true,
+        needsAdminReview: needsBranchAssignment,
+        needsBranchAssignment,
+        reviewReason,
+        prn: parsed.prn,
+        joiningYear: parsed.joiningYear,
+        branchCode: parsed.branchCode,
+        departmentCode: parsed.matched ? parsed.departmentCode : null,
+        branchLabel: parsed.matched ? parsed.branchLabel : null,
+        suggestedBatch: parsed.suggestedBatch,
+        suggestedBranch: parsed.matched ? parsed.suggestedBranch : null,
+        suggestedSerial: parsed.suggestedSerial,
+        verified: !needsBranchAssignment,
+        emailDerived: true,
+        adminEdited: false,
+        approved: true,
+        autoApproved: true,
+        autoApprovedAt: nowIso,
+        source: 'GOOGLE_SIGNIN',
+        createdAt: nowIso,
+      },
+    };
 
-  const nowIso = new Date().toISOString();
-  const pendingOnboarding = {
-    isStudentPattern: isAutoDerivedStudent,
-    needsAdminReview: !isAutoDerivedStudent,
-    reviewReason,
-    prn: isAutoDerivedStudent ? parsed.prn : null,
-    joiningYear: isAutoDerivedStudent ? parsed.joiningYear : null,
-    branchCode: parsed.branchCode,
-    departmentCode: isAutoDerivedStudent ? parsed.departmentCode : null,
-    branchLabel: isAutoDerivedStudent ? parsed.branchLabel : null,
-    suggestedBatch: isAutoDerivedStudent ? parsed.suggestedBatch : null,
-    suggestedBranch: isAutoDerivedStudent ? parsed.suggestedBranch : null,
-    suggestedSerial: isAutoDerivedStudent ? parsed.suggestedSerial : null,
-    verified: isAutoDerivedStudent,
-    emailDerived: isAutoDerivedStudent,
-    adminEdited: false,
-    approved: isAutoDerivedStudent,
-    autoApproved: isAutoDerivedStudent,
-    ...(isAutoDerivedStudent ? { autoApprovedAt: nowIso } : {}),
-    source: 'GOOGLE_SIGNIN',
-    createdAt: nowIso,
-  };
+    const created = await repo.createPendingUser({
+      uid: cleanUid,
+      email: normalizedEmail,
+      fullName: displayName,
+      avatarUrl: cleanGooglePhoto,
+      role: 'STUDENT',
+      prn: parsed.prn,
+      employeeId: null,
+      departmentId: resolvedDeptId,
+      academicYear: parsed.academicYear,
+      passwordHash: null,
+      accountStatus: 'ACTIVE',
+      active: true,
+      mustResetPassword: false,
+      preferences,
+    });
 
+    const filledFields = cleanGoogleName ? ['fullName'] : [];
+    filledFields.push('prn', 'joiningYear');
+    if (resolvedDeptId !== null) filledFields.push('departmentId');
+
+    return {
+      user: created,
+      isNew: true,
+      linkedNow: true,
+      autoApproved: true,
+      needsAdminReview: needsBranchAssignment,
+      needsBranchAssignment,
+      isBasicFaculty: false,
+      filledFields,
+      suggestion: parsed,
+    };
+  }
+
+  // Rule 4: Any other new @vvce.ac.in email -> ACTIVE FACULTY with BASIC unverified access ONLY.
+  // Never assigns HOD, Dean, Principal, or Admin automatically.
   const preferences: Record<string, unknown> = {
-    pendingOnboarding,
-    ...(isAutoDerivedStudent && parsed.joiningYear != null ? { joiningYear: parsed.joiningYear } : {}),
+    facultyVerified: false,
+    accessTier: 'BASIC_UNVERIFIED',
+    pendingOnboarding: {
+      isStudentPattern: false,
+      needsAdminReview: true,
+      needsBranchAssignment: false,
+      reviewReason: 'Basic Faculty access only (profile, own timetable, public announcements) until admin verification.',
+      prn: null,
+      joiningYear: null,
+      branchCode: null,
+      departmentCode: null,
+      branchLabel: null,
+      verified: false,
+      emailDerived: false,
+      adminEdited: false,
+      approved: true,
+      autoApproved: true,
+      autoApprovedAt: nowIso,
+      source: 'GOOGLE_SIGNIN',
+      createdAt: nowIso,
+    },
   };
 
   const created = await repo.createPendingUser({
@@ -550,30 +846,27 @@ export async function resolveGoogleSignInAccount<TUser extends MinimalUserRecord
     email: normalizedEmail,
     fullName: displayName,
     avatarUrl: cleanGooglePhoto,
-    role: isAutoDerivedStudent ? 'STUDENT' : 'UNASSIGNED',
-    prn: isAutoDerivedStudent ? parsed.prn : null,
+    role: 'FACULTY',
+    prn: null,
     employeeId: null,
-    departmentId: isAutoDerivedStudent ? resolvedDeptId : null,
-    academicYear: isAutoDerivedStudent ? parsed.academicYear : null,
+    departmentId: null,
+    academicYear: null,
     passwordHash: null,
-    accountStatus: isAutoDerivedStudent ? 'ACTIVE' : 'PENDING_APPROVAL',
-    active: isAutoDerivedStudent,
+    accountStatus: 'ACTIVE',
+    active: true,
     mustResetPassword: false,
     preferences,
   });
-
-  const filledFields = cleanGoogleName ? ['fullName'] : [];
-  if (isAutoDerivedStudent) {
-    filledFields.push('prn', 'joiningYear', 'departmentId');
-  }
 
   return {
     user: created,
     isNew: true,
     linkedNow: true,
-    autoApproved: isAutoDerivedStudent,
-    needsAdminReview: !isAutoDerivedStudent,
-    filledFields,
+    autoApproved: true,
+    needsAdminReview: true,
+    needsBranchAssignment: false,
+    isBasicFaculty: true,
+    filledFields: cleanGoogleName ? ['fullName'] : [],
     suggestion: parsed,
   };
 }

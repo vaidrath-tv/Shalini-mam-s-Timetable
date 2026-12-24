@@ -47,6 +47,7 @@ import type {
   UserRole,
 } from '../types';
 import { apiFetch, setCsrfToken } from '../lib/api';
+import { isGoogleAuthConfigured, signInWithGoogleIdentity } from '../lib/firebase';
 import { checkStrongPassword, generateStrongPassword } from '../lib/passwordPolicy';
 import { VVCELogo } from './VVCELogo';
 
@@ -214,6 +215,15 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [passError, setPassError] = useState<string | null>(null);
   const [passSuccess, setPassSuccess] = useState<string | null>(null);
   const passwordStrength = checkStrongPassword(newPassword);
+
+  // Set/Reset password via Google re-verification (Rule 9)
+  const [googleNewPassword, setGoogleNewPassword] = useState('');
+  const [googleConfirmPassword, setGoogleConfirmPassword] = useState('');
+  const [showGooglePass, setShowGooglePass] = useState(false);
+  const [googlePassSaving, setGooglePassSaving] = useState(false);
+  const [googlePassError, setGooglePassError] = useState<string | null>(null);
+  const [googlePassSuccess, setGooglePassSuccess] = useState<string | null>(null);
+  const googlePasswordStrength = checkStrongPassword(googleNewPassword);
 
   // Other Staff Admin contact update state
   const [phone, setPhone] = useState(user.phone || '');
@@ -648,6 +658,54 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       setPassError(err instanceof Error ? err.message : 'Unable to update password.');
     } finally {
       setPassSaving(false);
+    }
+  };
+
+  const handleSetPasswordViaGoogle = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setGooglePassError(null);
+    setGooglePassSuccess(null);
+
+    if (!isGoogleAuthConfigured) {
+      setGooglePassError('Google re-verification is currently unavailable. Please contact VVCE Administration.');
+      return;
+    }
+    if (!googlePasswordStrength.valid) {
+      setGooglePassError(googlePasswordStrength.error || 'Choose a stronger password.');
+      return;
+    }
+    if (googleNewPassword !== googleConfirmPassword) {
+      setGooglePassError('New password and confirmation do not match.');
+      return;
+    }
+
+    setGooglePassSaving(true);
+    try {
+      const { idToken } = await signInWithGoogleIdentity();
+      const res = await apiFetch<{
+        updated: boolean;
+        csrfToken?: string | null;
+        user: AuthUser;
+      }>('/api/auth/set-password-google', {
+        method: 'POST',
+        body: JSON.stringify({ idToken, newPassword: googleNewPassword }),
+      });
+      if (res.csrfToken) {
+        setCsrfToken(res.csrfToken);
+      }
+      onUserUpdated(res.user);
+      setGoogleNewPassword('');
+      setGoogleConfirmPassword('');
+      setGooglePassSuccess('Password saved. You can now sign in using either Google or your password.');
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : '';
+      if (rawMsg.includes('popup-closed-by-user')) {
+        setGooglePassError('Google re-verification window was closed before completion.');
+      } else {
+        setGooglePassError(rawMsg || 'Unable to set password after Google re-verification.');
+      }
+    } finally {
+      setGooglePassSaving(false);
     }
   };
 
@@ -2424,161 +2482,278 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       {/* TAB 4: SECURITY */}
       {activeTab === 'SECURITY' && (
         <div className="grid grid-cols-1 lg:grid-cols-5 gap-6 transition-opacity duration-200 motion-reduce:transition-none">
-          {/* Change Password Card */}
-          <form
-            onSubmit={handleChangePassword}
-            className="lg:col-span-3 bg-white dark:bg-[#111C2E] rounded-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4 self-start"
-          >
-            <div className="flex items-center gap-2.5 pb-3 border-b border-slate-100 dark:border-slate-800">
-              <KeyRound className="w-5 h-5 text-[#0F294A] dark:text-amber-400" />
-              <div>
-                <h2 className="text-base font-semibold text-slate-900 dark:text-white">Change Password</h2>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Update your login password anytime. Passwords are stored using cryptographic hashing.
-                </p>
-              </div>
-            </div>
+          <div className="lg:col-span-3 space-y-6 self-start">
+            {/* Set Password with Google Re-Verification Card */}
+            {(user.passwordNotSet || user.uid) && (
+              <form
+                onSubmit={handleSetPasswordViaGoogle}
+                className="bg-white dark:bg-[#111C2E] rounded-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4"
+              >
+                <div className="flex items-center gap-2.5 pb-3 border-b border-slate-100 dark:border-slate-800">
+                  <ShieldCheck className="w-5 h-5 text-[#0F294A] dark:text-amber-400" />
+                  <div>
+                    <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                      {user.passwordNotSet ? 'Set a Password (Google Re-Verification)' : 'Reset Password via Google'}
+                    </h2>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      {user.passwordNotSet
+                        ? 'Your account currently signs in with Google. Re-verify with Google to set a password for credential login too.'
+                        : 'Re-verify your linked Google account to set a new login password.'}
+                    </p>
+                  </div>
+                </div>
 
-            <div>
-              <label className={labelCls}>Current Password</label>
-              <div className="relative">
-                <input
-                  type={showCurrent ? 'text' : 'password'}
-                  required
-                  value={currentPassword}
-                  onChange={(e) => setCurrentPassword(e.target.value)}
-                  placeholder="Enter your current password"
-                  autoComplete="current-password"
-                  className={`${inputCls} pr-10`}
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowCurrent((v) => !v)}
-                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 cursor-pointer"
-                  aria-label={showCurrent ? 'Hide current password' : 'Show current password'}
-                >
-                  {showCurrent ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                </button>
-              </div>
-            </div>
-
-            <div>
-              <div className="flex items-center justify-between mb-1.5">
-                <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                  New Strong Password
-                </label>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const pwd = generateStrongPassword(12);
-                    setNewPassword(pwd);
-                    setConfirmPassword(pwd);
-                    setWasGenerated(true);
-                    setShowNew(true);
-                    setCopiedNewPass(false);
-                  }}
-                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0F294A] dark:text-amber-400 hover:underline cursor-pointer"
-                >
-                  <Sparkles className="w-3 h-3" />
-                  Generate strong password
-                </button>
-              </div>
-              <div className="relative">
-                <input
-                  type={showNew ? 'text' : 'password'}
-                  required
-                  minLength={8}
-                  value={newPassword}
-                  onChange={(e) => {
-                    setNewPassword(e.target.value);
-                    setWasGenerated(false);
-                    setCopiedNewPass(false);
-                  }}
-                  placeholder="Min 8 chars with A-Z, a-z, 0-9, symbol"
-                  autoComplete="new-password"
-                  className={`${inputCls} pr-16 font-mono`}
-                />
-                <div className="absolute right-2.5 top-1/2 -translate-y-1/2 flex items-center gap-1">
-                  {newPassword && (
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                      New Strong Password
+                    </label>
                     <button
                       type="button"
                       onClick={() => {
-                        navigator.clipboard?.writeText(newPassword);
-                        setCopiedNewPass(true);
+                        const pwd = generateStrongPassword(12);
+                        setGoogleNewPassword(pwd);
+                        setGoogleConfirmPassword(pwd);
+                        setShowGooglePass(true);
                       }}
-                      className="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 cursor-pointer"
-                      title="Copy password"
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0F294A] dark:text-amber-400 hover:underline cursor-pointer"
                     >
-                      {copiedNewPass ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                      <Sparkles className="w-3 h-3" />
+                      Generate strong password
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => setShowNew((v) => !v)}
-                    className="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 cursor-pointer"
-                    aria-label={showNew ? 'Hide new password' : 'Show new password'}
-                  >
-                    {showNew ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
+                  </div>
+                  <div className="relative">
+                    <input
+                      type={showGooglePass ? 'text' : 'password'}
+                      required
+                      minLength={8}
+                      value={googleNewPassword}
+                      onChange={(e) => setGoogleNewPassword(e.target.value)}
+                      placeholder="Min 8 chars with A-Z, a-z, 0-9, symbol"
+                      autoComplete="new-password"
+                      className={`${inputCls} pr-10 font-mono`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowGooglePass((v) => !v)}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 cursor-pointer"
+                      aria-label={showGooglePass ? 'Hide password' : 'Show password'}
+                    >
+                      {showGooglePass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                  <div className="mt-2 grid grid-cols-2 gap-1 text-[11px]">
+                    {[
+                      ['8+ characters', googlePasswordStrength.checks.length],
+                      ['Uppercase (A-Z)', googlePasswordStrength.checks.upper],
+                      ['Lowercase (a-z)', googlePasswordStrength.checks.lower],
+                      ['Number (0-9)', googlePasswordStrength.checks.number],
+                      ['Symbol (@#$!)', googlePasswordStrength.checks.symbol],
+                    ].map(([label, ok]) => (
+                      <span
+                        key={String(label)}
+                        className={ok ? 'text-emerald-700 dark:text-emerald-400 font-medium' : 'text-slate-400 dark:text-slate-500'}
+                      >
+                        {ok ? '✓' : '○'} {label}
+                      </span>
+                    ))}
+                  </div>
                 </div>
-              </div>
-              <div className="mt-2 grid grid-cols-2 gap-1 text-[11px]">
-                {[
-                  ['8+ characters', passwordStrength.checks.length],
-                  ['Uppercase (A-Z)', passwordStrength.checks.upper],
-                  ['Lowercase (a-z)', passwordStrength.checks.lower],
-                  ['Number (0-9)', passwordStrength.checks.number],
-                  ['Symbol (@#$!)', passwordStrength.checks.symbol],
-                ].map(([label, ok]) => (
-                  <span
-                    key={String(label)}
-                    className={ok ? 'text-emerald-700 dark:text-emerald-400 font-medium' : 'text-slate-400 dark:text-slate-500'}
-                  >
-                    {ok ? '✓' : '○'} {label}
-                  </span>
-                ))}
-              </div>
-              <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-                {wasGenerated
-                  ? `This generated password will be emailed to ${user.email} when you save.`
-                  : 'Passwords you type yourself are never emailed.'}
-              </p>
-            </div>
 
-            <div>
-              <label className={labelCls}>Confirm New Password</label>
-              <input
-                type={showNew ? 'text' : 'password'}
-                required
-                minLength={8}
-                value={confirmPassword}
-                onChange={(e) => setConfirmPassword(e.target.value)}
-                placeholder="Re-enter your new password"
-                autoComplete="new-password"
-                className={`${inputCls} font-mono`}
-              />
-            </div>
+                <div>
+                  <label className={labelCls}>Confirm New Password</label>
+                  <input
+                    type={showGooglePass ? 'text' : 'password'}
+                    required
+                    minLength={8}
+                    value={googleConfirmPassword}
+                    onChange={(e) => setGoogleConfirmPassword(e.target.value)}
+                    placeholder="Re-enter your new password"
+                    autoComplete="new-password"
+                    className={`${inputCls} font-mono`}
+                  />
+                </div>
 
-            {passError && (
-              <div className="rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
-                {passError}
-              </div>
-            )}
-            {passSuccess && (
-              <div className="rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 px-3 py-2 text-xs text-emerald-800 dark:text-emerald-300 flex items-center gap-2">
-                <CheckCircle2 className="w-4 h-4 shrink-0" />
-                {passSuccess}
-              </div>
+                {googlePassError && (
+                  <div className="rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+                    {googlePassError}
+                  </div>
+                )}
+                {googlePassSuccess && (
+                  <div className="rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 px-3 py-2 text-xs text-emerald-800 dark:text-emerald-300 flex items-center gap-2">
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    {googlePassSuccess}
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={googlePassSaving || !googlePasswordStrength.valid || !isGoogleAuthConfigured}
+                  className="w-full sm:w-auto px-5 py-2.5 rounded-lg bg-[#0F294A] hover:bg-[#163A66] dark:bg-amber-500 dark:hover:bg-amber-400 text-white dark:text-slate-950 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  {googlePassSaving ? 'Re-verifying with Google...' : 'Re-verify with Google & Set Password'}
+                </button>
+              </form>
             )}
 
-            <button
-              type="submit"
-              disabled={passSaving || !passwordStrength.valid}
-              className="w-full sm:w-auto px-5 py-2.5 rounded-lg bg-[#0F294A] hover:bg-[#163A66] dark:bg-amber-500 dark:hover:bg-amber-400 text-white dark:text-slate-950 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60"
-            >
-              {passSaving ? 'Updating Password...' : 'Update Password'}
-            </button>
-          </form>
+            {/* Change Password Card (shown when account already has a password) */}
+            {!user.passwordNotSet && (
+              <form
+                onSubmit={handleChangePassword}
+                className="bg-white dark:bg-[#111C2E] rounded-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4"
+              >
+                <div className="flex items-center gap-2.5 pb-3 border-b border-slate-100 dark:border-slate-800">
+                  <KeyRound className="w-5 h-5 text-[#0F294A] dark:text-amber-400" />
+                  <div>
+                    <h2 className="text-base font-semibold text-slate-900 dark:text-white">Change Password</h2>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Update your login password anytime. Passwords are stored using cryptographic hashing.
+                    </p>
+                  </div>
+                </div>
+
+                <div>
+                  <label className={labelCls}>Current Password</label>
+                  <div className="relative">
+                    <input
+                      type={showCurrent ? 'text' : 'password'}
+                      required
+                      value={currentPassword}
+                      onChange={(e) => setCurrentPassword(e.target.value)}
+                      placeholder="Enter your current password"
+                      autoComplete="current-password"
+                      className={`${inputCls} pr-10`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowCurrent((v) => !v)}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 cursor-pointer"
+                      aria-label={showCurrent ? 'Hide current password' : 'Show current password'}
+                    >
+                      {showCurrent ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                      New Strong Password
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const pwd = generateStrongPassword(12);
+                        setNewPassword(pwd);
+                        setConfirmPassword(pwd);
+                        setWasGenerated(true);
+                        setShowNew(true);
+                        setCopiedNewPass(false);
+                      }}
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0F294A] dark:text-amber-400 hover:underline cursor-pointer"
+                    >
+                      <Sparkles className="w-3 h-3" />
+                      Generate strong password
+                    </button>
+                  </div>
+                  <div className="relative">
+                    <input
+                      type={showNew ? 'text' : 'password'}
+                      required
+                      minLength={8}
+                      value={newPassword}
+                      onChange={(e) => {
+                        setNewPassword(e.target.value);
+                        setWasGenerated(false);
+                        setCopiedNewPass(false);
+                      }}
+                      placeholder="Min 8 chars with A-Z, a-z, 0-9, symbol"
+                      autoComplete="new-password"
+                      className={`${inputCls} pr-16 font-mono`}
+                    />
+                    <div className="absolute right-2.5 top-1/2 -translate-y-1/2 flex items-center gap-1">
+                      {newPassword && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard?.writeText(newPassword);
+                            setCopiedNewPass(true);
+                          }}
+                          className="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 cursor-pointer"
+                          title="Copy password"
+                        >
+                          {copiedNewPass ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setShowNew((v) => !v)}
+                        className="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 cursor-pointer"
+                        aria-label={showNew ? 'Hide new password' : 'Show new password'}
+                      >
+                        {showNew ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="mt-2 grid grid-cols-2 gap-1 text-[11px]">
+                    {[
+                      ['8+ characters', passwordStrength.checks.length],
+                      ['Uppercase (A-Z)', passwordStrength.checks.upper],
+                      ['Lowercase (a-z)', passwordStrength.checks.lower],
+                      ['Number (0-9)', passwordStrength.checks.number],
+                      ['Symbol (@#$!)', passwordStrength.checks.symbol],
+                    ].map(([label, ok]) => (
+                      <span
+                        key={String(label)}
+                        className={ok ? 'text-emerald-700 dark:text-emerald-400 font-medium' : 'text-slate-400 dark:text-slate-500'}
+                      >
+                        {ok ? '✓' : '○'} {label}
+                      </span>
+                    ))}
+                  </div>
+                  <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                    {wasGenerated
+                      ? `This generated password will be emailed to ${user.email} when you save.`
+                      : 'Passwords you type yourself are never emailed.'}
+                  </p>
+                </div>
+
+                <div>
+                  <label className={labelCls}>Confirm New Password</label>
+                  <input
+                    type={showNew ? 'text' : 'password'}
+                    required
+                    minLength={8}
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    placeholder="Re-enter your new password"
+                    autoComplete="new-password"
+                    className={`${inputCls} font-mono`}
+                  />
+                </div>
+
+                {passError && (
+                  <div className="rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+                    {passError}
+                  </div>
+                )}
+                {passSuccess && (
+                  <div className="rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 px-3 py-2 text-xs text-emerald-800 dark:text-emerald-300 flex items-center gap-2">
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    {passSuccess}
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={passSaving || !passwordStrength.valid}
+                  className="w-full sm:w-auto px-5 py-2.5 rounded-lg bg-[#0F294A] hover:bg-[#163A66] dark:bg-amber-500 dark:hover:bg-amber-400 text-white dark:text-slate-950 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  {passSaving ? 'Updating Password...' : 'Update Password'}
+                </button>
+              </form>
+            )}
+          </div>
 
           {/* Security & Privacy Status Card */}
           <div className="lg:col-span-2 bg-white dark:bg-[#111C2E] rounded-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-5 self-start">

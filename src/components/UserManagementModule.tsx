@@ -1349,6 +1349,18 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
     }
   };
 
+  const handleVerifyFaculty = async (u: ManagedUser) => {
+    try {
+      await apiFetch(`/api/users/${u.id}/verify-faculty`, {
+        method: 'POST',
+      });
+      toast.success(`Verified ${u.fullName} for full Faculty access.`);
+      await loadUsers();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to verify faculty account.');
+    }
+  };
+
   const handleOpenDuplicatesModal = async () => {
     setShowDuplicatesModal(true);
     setDuplicatesLoading(true);
@@ -1807,6 +1819,12 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
                         {u.googleLinked && (
                           <span className="text-[10px] font-semibold text-sky-700 dark:text-sky-400">· Google linked</span>
                         )}
+                        {u.role === 'FACULTY' && u.isBasicFaculty && (
+                          <span className="text-[10px] font-semibold text-amber-700 dark:text-amber-400">· Basic access (Unverified)</span>
+                        )}
+                        {u.needsBranchAssignment && !u.departmentId && (
+                          <span className="text-[10px] font-semibold text-rose-600 dark:text-rose-400">· Branch unassigned</span>
+                        )}
                         {effectiveStatus === 'PENDING_APPROVAL' ? (
                           <span className="text-[11px] font-medium text-amber-700 dark:text-amber-400">· Awaiting admin approval</span>
                         ) : u.passwordNotSet ? (
@@ -1872,6 +1890,16 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
                                   Reject
                                 </button>
                               </>
+                            )}
+                            {effectiveStatus !== 'PENDING_APPROVAL' && u.role === 'FACULTY' && u.isBasicFaculty && (
+                              <button
+                                type="button"
+                                onClick={() => handleVerifyFaculty(u)}
+                                title="Verify this faculty account for full faculty access"
+                                className="px-2.5 py-1.5 rounded-md bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-semibold cursor-pointer"
+                              >
+                                Verify Faculty
+                              </button>
                             )}
                             {effectiveStatus !== 'PENDING_APPROVAL' && isStudentOrCr && (
                               <button

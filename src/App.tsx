@@ -407,7 +407,11 @@ export default function App() {
   useEffect(() => {
     if (user && !user.mustResetPassword) {
       refreshWorkspace();
-      if (['FACULTY', 'HOD', 'DEAN', 'DEPT_ADMIN', 'COLLEGE_ADMIN', 'SUPER_ADMIN'].includes(user.role)) {
+      const isUserBasicFaculty = user.role === 'FACULTY' && Boolean(user.isBasicFaculty || user.facultyVerified === false);
+      if (
+        !isUserBasicFaculty &&
+        ['FACULTY', 'HOD', 'DEAN', 'DEPT_ADMIN', 'COLLEGE_ADMIN', 'SUPER_ADMIN'].includes(user.role)
+      ) {
         setMyStudentsChecked(false);
         apiFetch<{ hasStudents: boolean }>('/api/faculty/my-students/eligibility')
           .then((res) => setMyStudentsEligible(Boolean(res.hasStudents)))
@@ -535,6 +539,7 @@ export default function App() {
   const isHodOrDeptAdmin = activeRole === 'HOD' || activeRole === 'DEPT_ADMIN';
   const isAdmin = isTopAdmin || isDean || isHodOrDeptAdmin;
   const isFaculty = activeRole === 'FACULTY';
+  const isBasicFaculty = isFaculty && Boolean(effectiveUser?.isBasicFaculty || effectiveUser?.facultyVerified === false);
   const isNonFaculty = activeRole === 'NON_FACULTY';
   const isStudentOrCr = activeRole === 'STUDENT' || activeRole === 'CR';
   const unreadCount = useMemo(() => notifications.filter((n) => !n.isRead).length, [notifications]);
@@ -603,7 +608,22 @@ export default function App() {
       ];
     }
 
-    // 2. FACULTY
+    // 2. FACULTY (Basic unverified accounts see only own profile, own timetable, and public announcements)
+    if (isFaculty && isBasicFaculty) {
+      return [
+        {
+          heading: 'Basic Faculty Access',
+          items: [
+            { id: 'timetable', label: 'My Timetable', icon: CalendarClock },
+            { id: 'events', label: 'Public Announcements & Events', icon: Sparkles },
+            { id: 'notifications', label: 'Notifications', icon: Bell, badge: unreadCount },
+            { id: 'profile', label: 'My Profile', icon: UserCircle },
+            { id: 'settings', label: 'Settings', icon: Settings },
+          ],
+        },
+      ];
+    }
+
     if (isFaculty) {
       return [
         {
@@ -803,9 +823,9 @@ export default function App() {
         ],
       },
     ];
-  }, [isNonFaculty, isStudentOrCr, isFaculty, isHodOrDeptAdmin, isDean, activeRole, unreadCount, conflicts.length, myStudentsEligible]);
+  }, [isNonFaculty, isStudentOrCr, isFaculty, isBasicFaculty, isHodOrDeptAdmin, isDean, activeRole, unreadCount, conflicts.length, myStudentsEligible]);
 
-  const defaultNavForRole: NavSection = isNonFaculty ? 'profile' : 'dashboard';
+  const defaultNavForRole: NavSection = isNonFaculty || isBasicFaculty ? 'profile' : 'dashboard';
 
   // Strict frontend route access guard derived directly from active role's allowed sections
   const allowedNavIds = useMemo(() => {
@@ -1325,6 +1345,18 @@ export default function App() {
               </button>
             </div>
           </header>
+
+          {/* BASIC UNVERIFIED FACULTY NOTICE BANNER */}
+          {isBasicFaculty && !user.mustResetPassword && (
+            <div className="bg-amber-50 dark:bg-amber-950/40 border-b border-amber-200 dark:border-amber-800 px-4 sm:px-6 py-2">
+              <div className="max-w-7xl mx-auto flex items-center gap-2 text-xs text-amber-900 dark:text-amber-200">
+                <AlertTriangle className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0" />
+                <span>
+                  Basic Faculty access is active — you can view your profile, your own timetable, and public announcements. Student records, marks, approvals, and editing require admin verification.
+                </span>
+              </div>
+            </div>
+          )}
 
           {/* FIRST-LOGIN CHANGE PASSWORD BANNER */}
           {user.mustResetPassword && activeNav !== 'profile' && (

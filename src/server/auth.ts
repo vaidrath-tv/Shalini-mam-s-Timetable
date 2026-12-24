@@ -200,6 +200,8 @@ export interface AuthenticatedUser {
   mustResetPassword: boolean;
   tempPasswordExpiresAt: string | null;
   passwordNotSet: boolean;
+  facultyVerified: boolean;
+  isBasicFaculty: boolean;
   active: boolean;
   accountStatus: AccountStatus;
   disabledReason: string | null;
@@ -544,9 +546,12 @@ export function toAuthenticatedUser(row: typeof users.$inferSelect): Authenticat
   delete safePrefs.designation;
   delete safePrefs.secondaryRoles;
   delete safePrefs.readNotificationIds;
+  delete safePrefs.adminApprovedPersonalEmail;
 
   const primaryRole = row.role as UserRole;
   const authorizedRoles = deriveAuthorizedRoles(primaryRole, rawPrefs.secondaryRoles);
+  const isBasicFaculty = primaryRole === 'FACULTY' && rawPrefs.facultyVerified === false;
+  const facultyVerified = primaryRole === 'FACULTY' ? rawPrefs.facultyVerified !== false : true;
 
   return {
     id: row.id,
@@ -567,6 +572,8 @@ export function toAuthenticatedUser(row: typeof users.$inferSelect): Authenticat
     mustResetPassword: row.mustResetPassword,
     tempPasswordExpiresAt: row.tempPasswordExpiresAt ? new Date(row.tempPasswordExpiresAt).toISOString() : null,
     passwordNotSet: !row.passwordHash,
+    facultyVerified,
+    isBasicFaculty,
     active: row.active,
     accountStatus: ((row.accountStatus as AccountStatus) || (row.active ? 'ACTIVE' : 'DISABLED')),
     disabledReason: row.disabledReason ?? null,
@@ -584,12 +591,98 @@ export function toAuthenticatedUser(row: typeof users.$inferSelect): Authenticat
 const PASSWORD_RESET_EXEMPT_PATHS = new Set([
   '/auth/me',
   '/auth/change-password',
+  '/auth/set-password-google',
   '/auth/logout',
 ]);
 
 export function isPasswordResetExemptPath(path: string | undefined | null): boolean {
   const clean = String(path || '/').replace(/\/+$/, '') || '/';
   return PASSWORD_RESET_EXEMPT_PATHS.has(clean);
+}
+
+/**
+ * Returns true for auto-provisioned @vvce.ac.in faculty accounts that have not yet been
+ * verified by an administrator. Basic faculty may only access their own profile, own timetable,
+ * and public announcements/events — never student records, marks, approvals, or editing endpoints.
+ */
+export function isBasicUnverifiedFaculty(
+  user:
+    | {
+        role?: string | null;
+        isBasicFaculty?: boolean | null;
+        facultyVerified?: boolean | null;
+        preferences?: Record<string, unknown> | null;
+      }
+    | null
+    | undefined
+): boolean {
+  if (!user || user.role !== 'FACULTY') return false;
+  if (user.isBasicFaculty === true || user.facultyVerified === false) return true;
+  if (user.preferences && user.preferences.facultyVerified === false) return true;
+  return false;
+}
+
+const BASIC_FACULTY_GET_PATHS = new Set([
+  '/health',
+  '/auth/me',
+  '/auth/profile',
+  '/branding',
+  '/reference',
+  '/timetable',
+  '/timetable/export.ics',
+  '/events',
+  '/notifications',
+  '/calendar-blocks',
+  '/calendar/day-overrides',
+  '/calendar/effective-day',
+]);
+
+const BASIC_FACULTY_EVENT_ATTACHMENT_GET = /^\/events\/\d+\/attachments\/[A-Za-z0-9_-]+$/;
+const BASIC_FACULTY_NOTIF_READ_PATCH = /^\/notifications\/\d+\/read$/;
+
+export function isBasicFacultyAllowedRoute(
+  method: string | undefined | null,
+  path: string | undefined | null
+): boolean {
+  const m = String(method || 'GET').toUpperCase();
+  const cleanPath = String(path || '/').split('?')[0].replace(/\/+$/, '') || '/';
+
+  if (m === 'GET' || m === 'HEAD') {
+    if (BASIC_FACULTY_GET_PATHS.has(cleanPath)) return true;
+    if (BASIC_FACULTY_EVENT_ATTACHMENT_GET.test(cleanPath)) return true;
+    return false;
+  }
+
+  if (m === 'POST') {
+    return (
+      cleanPath === '/auth/logout' ||
+      cleanPath === '/auth/change-password' ||
+      cleanPath === '/auth/set-password-google' ||
+      cleanPath === '/notifications/read-all'
+    );
+  }
+
+  if (m === 'PATCH') {
+    return (
+      cleanPath === '/auth/profile' ||
+      cleanPath === '/auth/preferences' ||
+      BASIC_FACULTY_NOTIF_READ_PATCH.test(cleanPath)
+    );
+  }
+
+  return false;
+}
+
+export function enforceBasicFacultyGate(req: AuthRequest, res: Response, next: NextFunction): void {
+  if (isBasicUnverifiedFaculty(req.authUser) && !isBasicFacultyAllowedRoute(req.method, req.path)) {
+    res.status(403).json({
+      error:
+        'Your Faculty account has basic access only (own profile, own timetable, and public announcements) until an administrator verifies your account.',
+      code: 'BASIC_FACULTY_RESTRICTED',
+    });
+    return;
+  }
+  next();
 }
 
 function enforcePasswordResetGate(req: AuthRequest, res: Response, next: NextFunction): void {
@@ -600,7 +693,7 @@ function enforcePasswordResetGate(req: AuthRequest, res: Response, next: NextFun
     });
     return;
   }
-  next();
+  enforceBasicFacultyGate(req, res, next);
 }
 
 export async function requireAuth(req: AuthRequest, res: Response, next: NextFunction) {

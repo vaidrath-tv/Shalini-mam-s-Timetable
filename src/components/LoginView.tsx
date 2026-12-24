@@ -25,7 +25,7 @@ interface LoginViewProps {
 }
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const CONTINUOUS_ID_PATTERN = /^[A-Za-z0-9_-]{4,32}$/;
+const CONTINUOUS_ID_PATTERN = /^[A-Za-z0-9._+-]{3,64}$/;
 
 const ROLE_PORTALS: Array<{
   id: LoginPortal;
@@ -55,10 +55,10 @@ const ROLE_PORTALS: Array<{
     label: 'Faculty',
     shortLabel: 'Faculty',
     icon: Briefcase,
-    identifierLabel: 'Employee ID or College Email',
-    identifierPlaceholder: 'Employee ID or id@vvce.ac.in',
+    identifierLabel: 'Employee ID, College Email, or Username',
+    identifierPlaceholder: 'Employee ID, name@vvce.ac.in, or name',
     helperText:
-      'Sign in with your VVCE Employee ID or @vvce.ac.in college email to manage classes, mentoring, and event claims.',
+      'Sign in with your Employee ID, @vvce.ac.in college email, or the part before @ in your college email.',
     ctaLabel: 'Sign In as Faculty',
     allowEmail: true,
   },

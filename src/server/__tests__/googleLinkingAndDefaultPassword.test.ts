@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   GoogleAccountError,
+  classifyPendingGoogleAccount,
   detectDuplicateIdentifiers,
   formatPrnForStorage,
   isGoogleEmailVerified,
@@ -16,7 +17,13 @@ import {
   isPasswordMatchingDefault,
   resolveInitialAccountPassword,
 } from '../passwordService.ts';
-import { isPasswordResetExemptPath, hashPassword, verifyPassword } from '../auth.ts';
+import {
+  isBasicFacultyAllowedRoute,
+  isBasicUnverifiedFaculty,
+  isPasswordResetExemptPath,
+  hashPassword,
+  verifyPassword,
+} from '../auth.ts';
 
 const DEFAULT_DEPTS: Record<string, number> = {
   CSE: 1,
@@ -181,7 +188,7 @@ describe('Google Sign-In verification & strict student email parsing', () => {
     expect(upperAiml.departmentCode).not.toBe('CSE');
   });
 
-  it('sends unknown branch codes to admin review without guessing PRN or branch', () => {
+  it('keeps student-format unknown branch codes as unverified with derived PRN/year and blank branch', () => {
     for (const email of [
       '26vvceise0198@vvce.ac.in',
       '26vvceaiml0198@vvce.ac.in',
@@ -193,9 +200,11 @@ describe('Google Sign-In verification & strict student email parsing', () => {
     ]) {
       const parsed = parseStudentInstitutionalEmail(email);
       expect(parsed.matched).toBe(false);
+      expect(parsed.isStudentPattern).toBe(true);
       expect(parsed.status).toBe('UNKNOWN_BRANCH');
-      expect(parsed.prn).toBeNull();
-      expect(parsed.joiningYear).toBeNull();
+      expect(parsed.prn).toBe(email.split('@')[0].toLowerCase());
+      expect(parsed.joiningYear).toBe(2026);
+      expect(parsed.academicYear).toBe('2026-27');
       expect(parsed.departmentCode).toBeNull();
       expect(parsed.verified).toBe(false);
       expect(parsed.reason).toContain('Unknown branch code');
@@ -218,6 +227,7 @@ describe('Google Sign-In verification & strict student email parsing', () => {
     ]) {
       const parsed = parseStudentInstitutionalEmail(email);
       expect(parsed.matched).toBe(false);
+      expect(parsed.isStudentPattern).toBe(false);
       expect(parsed.status).toBe('NON_STUDENT_FORMAT');
       expect(parsed.prn).toBeNull();
       expect(parsed.joiningYear).toBeNull();
@@ -357,23 +367,25 @@ describe('Google Sign-In verification & strict student email parsing', () => {
     expect(disabled.user.active).toBe(false);
   });
 
-  it('queues unknown branch codes and missing department records for admin review with UNASSIGNED role and null PRN', async () => {
+  it('creates active Student with blank branch for unknown branch codes or missing department records', async () => {
     const { repo } = createMemoryRepo();
     const unknownBranch = await resolveGoogleSignInAccount(
       {
         uid: 'g-unknown-branch',
         email: '26vvcebiotech0001@vvce.ac.in',
-        fullName: 'Unknown Student',
+        fullName: 'Unknown Branch Student',
         emailVerified: true,
       },
       repo
     );
-    expect(unknownBranch.needsAdminReview).toBe(true);
-    expect(unknownBranch.user.role).toBe('UNASSIGNED');
-    expect(unknownBranch.user.prn).toBeNull();
+    expect(unknownBranch.autoApproved).toBe(true);
+    expect(unknownBranch.needsBranchAssignment).toBe(true);
+    expect(unknownBranch.user.role).toBe('STUDENT');
+    expect(unknownBranch.user.prn).toBe('26vvcebiotech0001');
+    expect(unknownBranch.user.academicYear).toBe('2026-27');
     expect(unknownBranch.user.departmentId).toBeNull();
-    expect(unknownBranch.user.accountStatus).toBe('PENDING_APPROVAL');
-    expect(unknownBranch.user.active).toBe(false);
+    expect(unknownBranch.user.accountStatus).toBe('ACTIVE');
+    expect(unknownBranch.user.active).toBe(true);
 
     // Known branch code but department missing from DB
     const { repo: emptyDeptRepo } = createMemoryRepo([], {});
@@ -386,29 +398,225 @@ describe('Google Sign-In verification & strict student email parsing', () => {
       },
       emptyDeptRepo
     );
-    expect(missingDept.needsAdminReview).toBe(true);
-    expect(missingDept.user.role).toBe('UNASSIGNED');
-    expect(missingDept.user.prn).toBeNull();
+    expect(missingDept.autoApproved).toBe(true);
+    expect(missingDept.needsBranchAssignment).toBe(true);
+    expect(missingDept.user.role).toBe('STUDENT');
+    expect(missingDept.user.prn).toBe('26vvcecv0010');
     expect(missingDept.user.departmentId).toBeNull();
+    expect(missingDept.user.accountStatus).toBe('ACTIVE');
+    expect(missingDept.user.active).toBe(true);
   });
 
-  it('never treats non-student emails as students or assigns any role automatically', async () => {
+  it('creates active basic unverified FACULTY for non-student @vvce.ac.in emails and never assigns HOD/Dean/Principal/Admin', async () => {
     const { repo } = createMemoryRepo();
     const res = await resolveGoogleSignInAccount(
       {
         uid: 'g-hod-attempt',
         email: 'hod.cse@vvce.ac.in',
-        fullName: 'Fake HOD',
+        fullName: 'New Staff Member',
         emailVerified: true,
       },
       repo
     );
-    expect(res.needsAdminReview).toBe(true);
-    expect(res.user.role).toBe('UNASSIGNED');
+    expect(res.autoApproved).toBe(true);
+    expect(res.isBasicFaculty).toBe(true);
+    expect(res.user.role).toBe('FACULTY');
     expect(res.user.prn).toBeNull();
     expect(res.user.departmentId).toBeNull();
-    expect(res.user.accountStatus).toBe('PENDING_APPROVAL');
-    expect(res.user.active).toBe(false);
+    expect(res.user.accountStatus).toBe('ACTIVE');
+    expect(res.user.active).toBe(true);
+    expect(res.user.preferences).toMatchObject({
+      facultyVerified: false,
+      accessTier: 'BASIC_UNVERIFIED',
+    });
+  });
+
+  it('allows personal @gmail.com sign-in ONLY when an admin has approved and linked it', async () => {
+    const { repo } = createMemoryRepo([
+      {
+        id: 201,
+        uid: 'linked-gmail-uid',
+        prn: null,
+        employeeId: 'EMP-901',
+        email: 'visiting.prof@gmail.com',
+        fullName: 'Visiting Professor',
+        role: 'FACULTY',
+        departmentId: 1,
+        academicYear: '2026-27',
+        avatarUrl: null,
+        passwordHash: null,
+        accountStatus: 'ACTIVE',
+        active: true,
+        mustResetPassword: false,
+        preferences: { adminApprovedPersonalEmail: true },
+      },
+      {
+        id: 202,
+        uid: null,
+        prn: null,
+        employeeId: null,
+        email: 'unapproved@gmail.com',
+        fullName: 'Random Gmail',
+        role: 'STUDENT',
+        departmentId: null,
+        academicYear: null,
+        avatarUrl: null,
+        passwordHash: null,
+        accountStatus: 'ACTIVE',
+        active: true,
+        mustResetPassword: false,
+        preferences: {},
+      },
+    ]);
+
+    const approved = await resolveGoogleSignInAccount(
+      { uid: 'linked-gmail-uid', email: 'visiting.prof@gmail.com', emailVerified: true },
+      repo
+    );
+    expect(approved.user.id).toBe(201);
+    expect(approved.user.accountStatus).toBe('ACTIVE');
+
+    await expect(
+      resolveGoogleSignInAccount(
+        { uid: 'some-uid', email: 'unapproved@gmail.com', emailVerified: true },
+        repo
+      )
+    ).rejects.toMatchObject({ code: 'NON_VVCE_EMAIL', statusCode: 403 });
+
+    await expect(
+      resolveGoogleSignInAccount(
+        { uid: 'other-uid', email: 'visiting.prof@gmail.com', emailVerified: true },
+        repo
+      )
+    ).rejects.toMatchObject({ code: 'GOOGLE_UID_MISMATCH', statusCode: 409 });
+  });
+
+  it('migrates legacy PENDING_APPROVAL Google accounts using exact rules and keeps disabled/rejected blocked', () => {
+    const knownStudentPatch = classifyPendingGoogleAccount(
+      {
+        email: '26vvcecseaiml0198@vvce.ac.in',
+        role: 'UNASSIGNED',
+        prn: null,
+        departmentId: null,
+        academicYear: null,
+        accountStatus: 'PENDING_APPROVAL',
+        active: false,
+        preferences: { pendingOnboarding: { source: 'GOOGLE_SIGNIN' } },
+      },
+      2
+    );
+    expect(knownStudentPatch).toMatchObject({
+      role: 'STUDENT',
+      accountStatus: 'ACTIVE',
+      active: true,
+      prn: '26vvcecseaiml0198',
+      departmentId: 2,
+      needsBranchAssignment: false,
+    });
+
+    const unknownBranchPatch = classifyPendingGoogleAccount(
+      {
+        email: '26vvcebiotech0002@vvce.ac.in',
+        role: 'UNASSIGNED',
+        prn: null,
+        departmentId: null,
+        academicYear: null,
+        accountStatus: 'PENDING_APPROVAL',
+        active: false,
+        preferences: { pendingOnboarding: { source: 'GOOGLE_SIGNIN' } },
+      },
+      null
+    );
+    expect(unknownBranchPatch).toMatchObject({
+      role: 'STUDENT',
+      accountStatus: 'ACTIVE',
+      active: true,
+      prn: '26vvcebiotech0002',
+      departmentId: null,
+      needsBranchAssignment: true,
+    });
+
+    const facultyPatch = classifyPendingGoogleAccount(
+      {
+        email: 'anita.sharma@vvce.ac.in',
+        role: 'UNASSIGNED',
+        prn: null,
+        departmentId: null,
+        academicYear: null,
+        accountStatus: 'PENDING_APPROVAL',
+        active: false,
+        preferences: { pendingOnboarding: { source: 'GOOGLE_SIGNIN' } },
+      },
+      null
+    );
+    expect(facultyPatch).toMatchObject({
+      role: 'FACULTY',
+      accountStatus: 'ACTIVE',
+      active: true,
+      isBasicFaculty: true,
+      preferences: { facultyVerified: false, accessTier: 'BASIC_UNVERIFIED' },
+    });
+
+    // Disabled / rejected accounts are NEVER migrated
+    expect(
+      classifyPendingGoogleAccount(
+        {
+          email: '26vvcecse0001@vvce.ac.in',
+          role: 'UNASSIGNED',
+          prn: null,
+          departmentId: null,
+          academicYear: null,
+          accountStatus: 'DISABLED',
+          active: false,
+          disabledReason: 'Rejected during review',
+          preferences: { pendingOnboarding: { source: 'GOOGLE_SIGNIN' } },
+        },
+        1
+      )
+    ).toBeNull();
+  });
+});
+
+describe('Basic unverified faculty server-side permission gate', () => {
+  it('identifies only unverified FACULTY accounts as restricted', () => {
+    expect(isBasicUnverifiedFaculty({ role: 'FACULTY', facultyVerified: false })).toBe(true);
+    expect(isBasicUnverifiedFaculty({ role: 'FACULTY', preferences: { facultyVerified: false } })).toBe(true);
+    expect(isBasicUnverifiedFaculty({ role: 'FACULTY', facultyVerified: true })).toBe(false);
+    expect(isBasicUnverifiedFaculty({ role: 'FACULTY', preferences: {} })).toBe(false);
+    expect(isBasicUnverifiedFaculty({ role: 'STUDENT', facultyVerified: false })).toBe(false);
+    expect(isBasicUnverifiedFaculty({ role: 'HOD', facultyVerified: false })).toBe(false);
+  });
+
+  it('allows only own profile, own timetable, public announcements, and auth security routes', () => {
+    // Allowed
+    expect(isBasicFacultyAllowedRoute('GET', '/auth/me')).toBe(true);
+    expect(isBasicFacultyAllowedRoute('GET', '/auth/profile')).toBe(true);
+    expect(isBasicFacultyAllowedRoute('PATCH', '/auth/profile')).toBe(true);
+    expect(isBasicFacultyAllowedRoute('GET', '/timetable')).toBe(true);
+    expect(isBasicFacultyAllowedRoute('GET', '/events')).toBe(true);
+    expect(isBasicFacultyAllowedRoute('GET', '/notifications')).toBe(true);
+    expect(isBasicFacultyAllowedRoute('PATCH', '/notifications/42/read')).toBe(true);
+    expect(isBasicFacultyAllowedRoute('POST', '/auth/set-password-google')).toBe(true);
+    expect(isBasicFacultyAllowedRoute('POST', '/auth/change-password')).toBe(true);
+    expect(isBasicFacultyAllowedRoute('POST', '/auth/logout')).toBe(true);
+
+    // Blocked (student records, marks, approvals, edits)
+    expect(isBasicFacultyAllowedRoute('GET', '/faculty/my-students')).toBe(false);
+    expect(isBasicFacultyAllowedRoute('GET', '/faculty/my-students/export')).toBe(false);
+    expect(isBasicFacultyAllowedRoute('GET', '/users')).toBe(false);
+    expect(isBasicFacultyAllowedRoute('GET', '/students/5/academic-history')).toBe(false);
+    expect(isBasicFacultyAllowedRoute('PUT', '/admin/students/5/academic-record')).toBe(false);
+    expect(isBasicFacultyAllowedRoute('GET', '/issues')).toBe(false);
+    expect(isBasicFacultyAllowedRoute('GET', '/mentors/assignments')).toBe(false);
+    expect(isBasicFacultyAllowedRoute('POST', '/events')).toBe(false);
+    expect(isBasicFacultyAllowedRoute('PATCH', '/events/1')).toBe(false);
+    expect(isBasicFacultyAllowedRoute('DELETE', '/events/1')).toBe(false);
+    expect(isBasicFacultyAllowedRoute('POST', '/timetable/entries')).toBe(false);
+    expect(isBasicFacultyAllowedRoute('GET', '/change-requests')).toBe(false);
+    expect(isBasicFacultyAllowedRoute('PATCH', '/change-requests/1')).toBe(false);
+    expect(isBasicFacultyAllowedRoute('POST', '/users/1/approve')).toBe(false);
+    expect(isBasicFacultyAllowedRoute('GET', '/builder/exams')).toBe(false);
+    expect(isBasicFacultyAllowedRoute('GET', '/reports')).toBe(false);
   });
 });
 
@@ -734,9 +942,10 @@ describe('DEFAULT_USER_PASSWORD & forced password reset gate', () => {
     expect(isPasswordMatchingDefault(MOCK_ENV_SECRET, '')).toBe(false);
   });
 
-  it('exempts only /auth/me, /auth/change-password, and /auth/logout from forced password reset gate', () => {
+  it('exempts only /auth/me, /auth/change-password, /auth/set-password-google, and /auth/logout from forced password reset gate', () => {
     expect(isPasswordResetExemptPath('/auth/me')).toBe(true);
     expect(isPasswordResetExemptPath('/auth/change-password')).toBe(true);
+    expect(isPasswordResetExemptPath('/auth/set-password-google')).toBe(true);
     expect(isPasswordResetExemptPath('/auth/logout')).toBe(true);
     expect(isPasswordResetExemptPath('/auth/logout/')).toBe(true);
 

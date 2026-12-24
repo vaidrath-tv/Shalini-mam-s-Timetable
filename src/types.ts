@@ -38,6 +38,8 @@ export interface AuthUser {
   mustResetPassword: boolean;
   tempPasswordExpiresAt?: string | null;
   passwordNotSet?: boolean;
+  facultyVerified?: boolean;
+  isBasicFaculty?: boolean;
   active?: boolean;
   accountStatus?: AccountStatus;
   disabledReason?: string | null;
@@ -125,6 +127,9 @@ export interface ManagedUser {
   mustResetPassword?: boolean;
   tempPasswordExpiresAt?: string | null;
   passwordNotSet?: boolean;
+  facultyVerified?: boolean;
+  isBasicFaculty?: boolean;
+  needsBranchAssignment?: boolean;
   active: boolean;
   accountStatus?: AccountStatus;
   disabledReason?: string | null;
@@ -139,6 +144,7 @@ export interface ManagedUser {
     suggestedSerial?: string | null;
     isStudentPattern?: boolean;
     needsAdminReview?: boolean;
+    needsBranchAssignment?: boolean;
     reviewReason?: string | null;
     prn?: string | null;
     joiningYear?: number | null;

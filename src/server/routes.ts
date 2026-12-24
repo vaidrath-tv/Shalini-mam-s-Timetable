@@ -68,6 +68,7 @@ import {
   generateSecureTempPassword,
   hashPassword,
   isAllowedCollegeEmail,
+  isBasicUnverifiedFaculty,
   isDeanAccount,
   isPermanentAccount,
   isPrincipalAccount,
@@ -325,6 +326,24 @@ async function findUserByIdentifier(identifier: string): Promise<typeof users.$i
     if (facUserByEmail) return facUserByEmail;
   }
 
+  // Rule 8: Faculty can also sign in using the part before '@' in their college email
+  // (case-insensitive, unique match only — never matches ambiguous prefixes or students).
+  if (lowerId && !lowerId.includes('@')) {
+    const localMatches = await db
+      .select()
+      .from(users)
+      .where(
+        and(
+          sql`LOWER(SPLIT_PART(TRIM(COALESCE(${users.email}, '')), '@', 1)) = ${lowerId}`,
+          sql`${users.role} IN ('FACULTY', 'HOD', 'DEAN')`
+        )
+      )
+      .limit(2);
+    if (localMatches.length === 1) {
+      return localMatches[0];
+    }
+  }
+
   return undefined;
 }
 
@@ -555,14 +574,6 @@ router.post('/auth/google', authRateLimiter(25, 15 * 60 * 1000), async (req, res
     }
 
     const normalizedEmail = normalizeEmailKey(decoded.email);
-    if (!isAllowedCollegeEmail(normalizedEmail)) {
-      await writeAudit({
-        action: 'LOGIN_BLOCKED',
-        entityType: 'auth',
-        summary: `Blocked Google Sign-In attempt with personal/non-VVCE email: ${normalizedEmail}.`,
-      });
-      return res.status(403).json({ error: BLOCKED_PERSONAL_EMAIL_MESSAGE });
-    }
 
     let resolved: Awaited<ReturnType<typeof resolveGoogleSignInAccount<typeof users.$inferSelect>>>;
     try {
@@ -591,26 +602,33 @@ router.post('/auth/google', authRateLimiter(25, 15 * 60 * 1000), async (req, res
     }
 
     const synced = resolved.user;
-    if (resolved.isNew && resolved.autoApproved) {
+    if (resolved.isNew && resolved.isBasicFaculty) {
+      await writeAudit({
+        action: 'GOOGLE_SIGNIN_BASIC_FACULTY_CREATED',
+        entityType: 'user',
+        entityId: synced.id,
+        summary: `Activated new basic unverified Faculty account via verified Google Sign-In for ${synced.email}. Restricted to own profile, own timetable, and public announcements until admin verification.`,
+      });
+    } else if (resolved.isNew && resolved.needsBranchAssignment) {
+      await writeAudit({
+        action: 'GOOGLE_SIGNIN_STUDENT_ACTIVE_BRANCH_UNASSIGNED',
+        entityType: 'user',
+        entityId: synced.id,
+        summary: `Activated new student account via verified Google Sign-In for ${synced.email} (PRN: ${synced.prn}) with branch left blank for admin assignment.`,
+      });
+    } else if (resolved.isNew && resolved.autoApproved) {
       await writeAudit({
         action: 'GOOGLE_SIGNIN_STUDENT_AUTO_APPROVED',
         entityType: 'user',
         entityId: synced.id,
         summary: `Auto-approved and activated new student account via verified Google Sign-In for ${synced.email} (PRN: ${synced.prn}).`,
       });
-    } else if (resolved.isNew) {
-      await writeAudit({
-        action: 'GOOGLE_SIGNIN_PENDING_CREATED',
-        entityType: 'user',
-        entityId: synced.id,
-        summary: `Created pending account for admin review via Google Sign-In for ${synced.email} (no role or PRN assigned automatically).`,
-      });
     } else if (resolved.autoApproved) {
       await writeAudit({
-        action: 'GOOGLE_SIGNIN_STUDENT_AUTO_APPROVED',
+        action: resolved.isBasicFaculty ? 'GOOGLE_SIGNIN_BASIC_FACULTY_ACTIVATED' : 'GOOGLE_SIGNIN_STUDENT_AUTO_APPROVED',
         entityType: 'user',
         entityId: synced.id,
-        summary: `Auto-approved previously pending student Google account ${synced.email} (PRN: ${synced.prn}).`,
+        summary: `Migrated and activated previously pending Google account ${synced.email} as ${synced.role}${synced.prn ? ` (PRN: ${synced.prn})` : ''}.`,
       });
     } else if (resolved.linkedNow || resolved.filledFields.length > 0) {
       await writeAudit({
@@ -629,8 +647,7 @@ router.post('/auth/google', authRateLimiter(25, 15 * 60 * 1000), async (req, res
         summary: `Blocked Google Sign-In for pending-review account ${synced.email}.`,
       });
       return res.status(403).json({
-        error:
-          'Your @vvce.ac.in account requires admin review before sign-in because it does not match a known student branch format. Please wait for VVCE Administration to assign your role and activate your account.',
+        error: 'Your account is pending administrator approval. Please contact VVCE Administration.',
         code: 'PENDING_APPROVAL',
         isNewPending: resolved.isNew,
         needsAdminReview: true,
@@ -922,6 +939,110 @@ router.post('/auth/change-password', requireAuth, authRateLimiter(15, 15 * 60 * 
   }
 });
 
+// Rule 9: After Google sign-in, allow setting/resetting a password from Security after re-verifying with Google.
+router.post('/auth/set-password-google', requireAuth, authRateLimiter(15, 15 * 60 * 1000), async (req: AuthRequest, res: Response) => {
+  try {
+    const { idToken, newPassword } = req.body || {};
+    if (typeof idToken !== 'string' || !idToken.trim()) {
+      return res.status(400).json({ error: 'Please re-verify your identity with Google first.' });
+    }
+    if (typeof newPassword !== 'string' || !newPassword) {
+      return res.status(400).json({ error: 'New password is required.' });
+    }
+    const strengthErr = validateStrongPassword(newPassword);
+    if (strengthErr) {
+      return res.status(400).json({ error: strengthErr });
+    }
+    if (isPasswordMatchingDefault(newPassword)) {
+      return res.status(400).json({ error: 'New password must be different from the institutional default password.' });
+    }
+
+    let decoded: { uid: string; email?: string; email_verified?: boolean };
+    try {
+      decoded = await adminAuth.verifyIdToken(idToken.trim());
+    } catch {
+      return res.status(401).json({ error: 'Google re-verification failed or expired. Please try again.' });
+    }
+
+    if (!isGoogleEmailVerified(decoded)) {
+      return res.status(403).json({ error: 'Google did not return a verified email address.' });
+    }
+
+    const [row] = await db.select().from(users).where(eq(users.id, req.authUser!.id)).limit(1);
+    if (!row) {
+      return res.status(404).json({ error: 'User account not found.' });
+    }
+
+    const tokenEmail = normalizeEmailKey(decoded.email);
+    const accountEmail = normalizeEmailKey(row.email);
+    const tokenUid = String(decoded.uid || '').trim();
+
+    if (row.uid) {
+      if (tokenUid !== row.uid) {
+        await writeAudit({
+          actor: req.authUser,
+          action: 'PASSWORD_SET_GOOGLE_BLOCKED',
+          entityType: 'user',
+          entityId: row.id,
+          summary: `Blocked Google re-verified password setup due to Google identity mismatch for ${row.email}.`,
+        });
+        return res.status(403).json({
+          error: 'Google re-verification did not match the Google account linked to this profile.',
+          code: 'GOOGLE_REVERIFY_MISMATCH',
+        });
+      }
+    } else {
+      if (tokenEmail !== accountEmail) {
+        return res.status(403).json({
+          error: 'Google re-verification email does not match your signed-in account email.',
+          code: 'GOOGLE_REVERIFY_MISMATCH',
+        });
+      }
+      const [uidConflict] = await db.select({ id: users.id }).from(users).where(eq(users.uid, tokenUid)).limit(1);
+      if (uidConflict && uidConflict.id !== row.id) {
+        return res.status(409).json({
+          error: 'This Google account is already linked to a different VVCE account.',
+          code: 'GOOGLE_UID_ALREADY_LINKED',
+        });
+      }
+    }
+
+    const nextTokenVersion = (row.tokenVersion || 1) + 1;
+    const [updated] = await db
+      .update(users)
+      .set({
+        ...(row.uid ? {} : { uid: tokenUid }),
+        passwordHash: hashPassword(newPassword),
+        tempPasswordExpiresAt: null,
+        mustResetPassword: false,
+        failedLoginAttempts: 0,
+        lockedUntil: null,
+        tokenVersion: nextTokenVersion,
+      })
+      .where(eq(users.id, row.id))
+      .returning();
+
+    await writeAudit({
+      actor: req.authUser,
+      action: 'PASSWORD_SET_VIA_GOOGLE_REVERIFY',
+      entityType: 'user',
+      entityId: row.id,
+      summary: `${row.email} set their account password after re-verifying with Google.`,
+    });
+
+    const authUser = toAuthenticatedUser(updated);
+    const rememberSession = Boolean(req.authRememberSession);
+    const token = issueSessionToken(authUser.id, authUser.role, nextTokenVersion, rememberSession);
+    const csrfToken = setAuthCookies(res, req, token, rememberSession);
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ updated: true, user: authUser, csrfToken });
+  } catch (err) {
+    console.error('Set password via Google error:', err);
+    res.status(500).json({ error: 'Unable to set password right now.' });
+  }
+});
+
 router.get('/auth/profile', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const actor = req.authUser!;
@@ -1049,6 +1170,15 @@ router.patch('/auth/preferences', requireAuth, async (req: AuthRequest, res: Res
     delete incoming.phone;
     delete incoming.designation;
     delete incoming.capabilities;
+    delete incoming.facultyVerified;
+    delete incoming.accessTier;
+    delete incoming.adminApprovedPersonalEmail;
+    delete incoming.adminEdited;
+    delete incoming.adminLocked;
+    delete incoming.pendingOnboarding;
+    delete incoming.joiningYear;
+    delete incoming.secondaryRoles;
+    delete incoming.readNotificationIds;
 
     const merged = { ...existing, ...incoming };
     const [updated] = await db.update(users).set({ preferences: merged }).where(eq(users.id, row.id)).returning();
@@ -1141,14 +1271,21 @@ router.get('/reference', requireAuth, async (req: AuthRequest, res: Response) =>
       const myFac = allFaculty.find(
         (f) => (f.userId && f.userId === actor.id) || f.email.toLowerCase() === actor.email.toLowerCase()
       );
-      const taughtSectionIds = getFacultyTaughtSectionIds({
-        facultyId: myFac?.id ?? null,
-        allEntries,
-        allAssignments,
-        allSections,
-      });
-      scopedSections = allSections.filter((s) => taughtSectionIds.has(s.id));
-      scopedFaculty = myFac ? allFaculty.filter((f) => f.id === myFac.id || f.departmentId === myFac.departmentId) : [];
+      if (isBasicUnverifiedFaculty(actor)) {
+        scopedSections = [];
+        scopedSubjects = [];
+        scopedRooms = [];
+        scopedFaculty = myFac ? [myFac] : [];
+      } else {
+        const taughtSectionIds = getFacultyTaughtSectionIds({
+          facultyId: myFac?.id ?? null,
+          allEntries,
+          allAssignments,
+          allSections,
+        });
+        scopedSections = allSections.filter((s) => taughtSectionIds.has(s.id));
+        scopedFaculty = myFac ? allFaculty.filter((f) => f.id === myFac.id || f.departmentId === myFac.departmentId) : [];
+      }
     } else if (isDeptScopedAdmin && actor.departmentId) {
       scopedSections = allSections.filter((s) => s.departmentId === actor.departmentId);
       scopedSubjects = allSubjects.filter((s) => s.departmentId === actor.departmentId);
@@ -2121,37 +2258,47 @@ router.get('/timetable', requireAuth, async (req: AuthRequest, res: Response) =>
     const actor = req.authUser!;
     const isAdmin = ADMIN_ROLES.includes(actor.role);
     const isFaculty = actor.role === 'FACULTY';
+    const isBasicFac = isBasicUnverifiedFaculty(actor);
     const myFac = isFaculty
       ? maps.allFaculty.find(
           (f) => (f.userId && f.userId === actor.id) || f.email.toLowerCase() === actor.email.toLowerCase()
         )
       : null;
 
-    const taughtSectionIds = isFaculty
-      ? getFacultyTaughtSectionIds({
-          facultyId: myFac?.id ?? null,
-          allEntries,
-          allAssignments,
-          allSections: maps.allSections,
-        })
-      : new Set<number>();
+    const taughtSectionIds =
+      isFaculty && !isBasicFac
+        ? getFacultyTaughtSectionIds({
+            facultyId: myFac?.id ?? null,
+            allEntries,
+            allAssignments,
+            allSections: maps.allSections,
+          })
+        : new Set<number>();
 
-    const scopedResult = scopeTimetableEntriesForUser({
-      actor,
-      allEntries,
-      query: {
-        departmentId: departmentId ? String(departmentId) : null,
-        semester: semester ? String(semester) : null,
-        sectionId: sectionId ? String(sectionId) : null,
-        labBatch: labBatch ? String(labBatch) : null,
-        facultyId: facultyId ? String(facultyId) : null,
-        roomId: roomId ? String(roomId) : null,
-        entryType: entryType ? String(entryType) : null,
-        dayOfWeek: dayOfWeek ? String(dayOfWeek) : null,
-      },
-      myFacultyId: myFac?.id ?? null,
-      taughtSectionIds,
-    });
+    const scopedResult = isBasicFac
+      ? {
+          entries: myFac ? allEntries.filter((e) => e.facultyId === myFac.id) : [],
+          forcedSectionId: null,
+          forcedFacultyId: myFac?.id ?? null,
+          taughtSectionIds: [] as number[],
+          forbiddenReason: null,
+        }
+      : scopeTimetableEntriesForUser({
+          actor,
+          allEntries,
+          query: {
+            departmentId: departmentId ? String(departmentId) : null,
+            semester: semester ? String(semester) : null,
+            sectionId: sectionId ? String(sectionId) : null,
+            labBatch: labBatch ? String(labBatch) : null,
+            facultyId: facultyId ? String(facultyId) : null,
+            roomId: roomId ? String(roomId) : null,
+            entryType: entryType ? String(entryType) : null,
+            dayOfWeek: dayOfWeek ? String(dayOfWeek) : null,
+          },
+          myFacultyId: myFac?.id ?? null,
+          taughtSectionIds,
+        });
 
     if (scopedResult.forbiddenReason) {
       return res.status(403).json({ error: scopedResult.forbiddenReason });
@@ -3428,13 +3575,19 @@ router.get('/events', requireAuth, async (req: AuthRequest, res: Response) => {
     const isAdmin = ADMIN_ROLES.includes(actor.role);
     const isStaff = STAFF_ROLES.includes(actor.role);
 
+    const isBasicFac = isBasicUnverifiedFaculty(actor);
+
     let filtered = allEvents.filter((e) => {
-      if (scope === 'mine') return e.createdBy === actor.id;
+      if (scope === 'mine') return isBasicFac ? false : e.createdBy === actor.id;
       if (scope === 'upcoming') {
         if (['ARCHIVED', 'COMPLETED', 'PENDING_APPROVAL', 'REJECTED'].includes(e.status)) return false;
       }
       if (includeArchived === 'false' && e.status === 'ARCHIVED') return false;
       if (isAdmin) return true;
+      if (isBasicFac) {
+        if (e.category === 'EXAM') return false;
+        return !['PENDING_APPROVAL', 'REJECTED'].includes(e.status);
+      }
       if (isStaff && e.createdBy === actor.id) return true;
       // Students & CR only see EXAM events belonging to their own department and semester
       if ((actor.role === 'STUDENT' || actor.role === 'CR') && e.category === 'EXAM') {
@@ -5071,6 +5224,14 @@ router.get('/notifications', requireAuth, async (req: AuthRequest, res: Response
         }
         return u.sectionId === n.targetSectionId;
       }
+      // Basic unverified faculty see ONLY direct notifications to them and public broadcast announcements
+      if (isBasicUnverifiedFaculty(u)) {
+        if (n.targetRole && n.targetRole !== 'FACULTY') return false;
+        if (n.targetSectionId || n.targetDepartmentId || meta.targetSemester) return false;
+        return ['OFFICIAL_NOTICE', 'ANNOUNCEMENT', 'GENERAL', 'EVENT', 'EVENT_REMINDER', 'HOLIDAY'].includes(
+          String(n.category || '').toUpperCase()
+        ) || n.targetRole === null;
+      }
       // Department-targeted notification: only matching department (or top admins)
       if (n.targetDepartmentId) {
         if (isTopAdmin) return true;
@@ -5347,6 +5508,13 @@ router.get('/users', requireAuth, requireRoles(...ADMIN_ROLES), async (req: Auth
           mustResetPassword: safe.mustResetPassword,
           tempPasswordExpiresAt: safe.tempPasswordExpiresAt,
           passwordNotSet: safe.passwordNotSet,
+          facultyVerified: safe.facultyVerified,
+          isBasicFaculty: safe.isBasicFaculty,
+          needsBranchAssignment: (() => {
+            const rawPrefs = row.preferences as Record<string, unknown> | null;
+            const pending = rawPrefs?.pendingOnboarding as Record<string, unknown> | null;
+            return Boolean(safe.role === 'STUDENT' && !safe.departmentId && pending?.needsBranchAssignment);
+          })(),
           active: row.active,
           accountStatus: safe.accountStatus,
           disabledReason: safe.disabledReason,
@@ -5463,12 +5631,16 @@ router.post('/users/:id/approve', requireAuth, requireRoles(...ADMIN_ROLES), asy
 
     const existingPrefs = ((existing.preferences as Record<string, unknown>) || {});
     const prevPending = (existingPrefs.pendingOnboarding as Record<string, unknown>) || {};
-    const nextPrefs = {
+    const nextPrefs: Record<string, unknown> = {
       ...existingPrefs,
       adminEdited: true,
+      ...(targetRole === 'FACULTY'
+        ? { facultyVerified: true, accessTier: 'VERIFIED' }
+        : {}),
       pendingOnboarding: {
         ...prevPending,
         needsAdminReview: false,
+        needsBranchAssignment: false,
         adminEdited: true,
         verified: true,
         approved: true,
@@ -5936,8 +6108,8 @@ router.patch('/users/:id', requireAuth, requireRoles(...ADMIN_ROLES), async (req
       if (targetIsDean && cleanEmail !== DEAN_EMAIL) {
         return res.status(403).json({ error: 'The permanent Dean email address cannot be changed.' });
       }
-      if (!isAllowedCollegeEmail(cleanEmail)) {
-        return res.status(400).json({ error: 'Only official @vvce.ac.in college emails are allowed.' });
+      if (!isAllowedCollegeEmail(cleanEmail) && b.adminApprovedPersonalEmail !== true) {
+        return res.status(400).json({ error: 'Only official @vvce.ac.in college emails are allowed unless explicitly approved by an administrator.' });
       }
       if (cleanEmail !== existing.email) {
         const dup = await db.select({ id: users.id }).from(users).where(sql`LOWER(${users.email}) = ${cleanEmail}`).limit(1);
@@ -6053,6 +6225,26 @@ router.patch('/users/:id', requireAuth, requireRoles(...ADMIN_ROLES), async (req
       updates.preferences = nextPrefs;
     }
 
+    if (b.facultyVerified !== undefined && (existing.role === 'FACULTY' || updates.role === 'FACULTY')) {
+      const nextVerified = Boolean(b.facultyVerified);
+      nextPrefs.facultyVerified = nextVerified;
+      nextPrefs.accessTier = nextVerified ? 'VERIFIED' : 'BASIC_UNVERIFIED';
+      if (nextPrefs.pendingOnboarding && typeof nextPrefs.pendingOnboarding === 'object') {
+        nextPrefs.pendingOnboarding = {
+          ...(nextPrefs.pendingOnboarding as Record<string, unknown>),
+          needsAdminReview: !nextVerified,
+          verified: nextVerified,
+          ...(nextVerified ? { verifiedAt: new Date().toISOString(), verifiedBy: actor.id } : {}),
+        };
+      }
+      updates.preferences = nextPrefs;
+    }
+
+    if (b.adminApprovedPersonalEmail !== undefined && TOP_ADMIN_ROLES.includes(actor.role)) {
+      nextPrefs.adminApprovedPersonalEmail = Boolean(b.adminApprovedPersonalEmail);
+      updates.preferences = nextPrefs;
+    }
+
     // Mark admin-corrected records so subsequent Google Sign-Ins never overwrite admin corrections
     if (
       updates.fullName !== undefined ||
@@ -6060,13 +6252,15 @@ router.patch('/users/:id', requireAuth, requireRoles(...ADMIN_ROLES), async (req
       updates.employeeId !== undefined ||
       updates.role !== undefined ||
       updates.departmentId !== undefined ||
-      updates.academicYear !== undefined
+      updates.academicYear !== undefined ||
+      b.facultyVerified !== undefined
     ) {
       nextPrefs.adminEdited = true;
       if (nextPrefs.pendingOnboarding && typeof nextPrefs.pendingOnboarding === 'object') {
         nextPrefs.pendingOnboarding = {
           ...(nextPrefs.pendingOnboarding as Record<string, unknown>),
           adminEdited: true,
+          ...(updates.departmentId ? { needsBranchAssignment: false, needsAdminReview: false } : {}),
         };
       }
       updates.preferences = nextPrefs;
@@ -6115,6 +6309,71 @@ router.patch('/users/:id', requireAuth, requireRoles(...ADMIN_ROLES), async (req
   } catch (err) {
     console.error('Update user error:', err);
     res.status(500).json({ error: 'Unable to update user account.' });
+  }
+});
+
+// Verify a basic auto-provisioned @vvce.ac.in Faculty account for full Faculty access
+router.post('/users/:id/verify-faculty', requireAuth, requireRoles(...ADMIN_ROLES), async (req: AuthRequest, res: Response) => {
+  try {
+    const actor = req.authUser!;
+    const id = Number(req.params.id);
+    const [existing] = await db.select().from(users).where(eq(users.id, id)).limit(1);
+    if (!existing) return res.status(404).json({ error: 'User account not found.' });
+    if (existing.role !== 'FACULTY') {
+      return res.status(400).json({ error: 'Only Faculty accounts can be verified here.' });
+    }
+    const isTopAdmin = TOP_ADMIN_ROLES.includes(actor.role);
+    if (!isTopAdmin && actor.departmentId && existing.departmentId && existing.departmentId !== actor.departmentId) {
+      return res.status(403).json({ error: 'You can only verify faculty accounts within your own department.' });
+    }
+
+    const existingPrefs = ((existing.preferences as Record<string, unknown>) || {});
+    const prevPending = (existingPrefs.pendingOnboarding as Record<string, unknown>) || {};
+    const nowIso = new Date().toISOString();
+    const nextPrefs: Record<string, unknown> = {
+      ...existingPrefs,
+      facultyVerified: true,
+      accessTier: 'VERIFIED',
+      adminEdited: true,
+      pendingOnboarding: {
+        ...prevPending,
+        needsAdminReview: false,
+        verified: true,
+        verifiedAt: nowIso,
+        verifiedBy: actor.id,
+      },
+    };
+
+    const [updated] = await db
+      .update(users)
+      .set({
+        preferences: nextPrefs as typeof users.$inferInsert['preferences'],
+      })
+      .where(eq(users.id, id))
+      .returning();
+
+    await db.insert(notifications).values({
+      userId: updated.id,
+      category: 'OFFICIAL_NOTICE',
+      priority: 'NORMAL',
+      title: 'Faculty Account Verified',
+      message: `Your VVCE Faculty account has been verified by ${actor.fullName}. Full faculty access is now enabled.`,
+      metadata: { actionView: 'dashboard' },
+      createdBy: actor.id,
+    });
+
+    await writeAudit({
+      actor,
+      action: 'FACULTY_VERIFIED',
+      entityType: 'user',
+      entityId: updated.id,
+      summary: `Verified Faculty account ${updated.email} for full faculty access.`,
+    });
+
+    res.json({ verified: true, user: toAuthenticatedUser(updated) });
+  } catch (err) {
+    console.error('Verify faculty error:', err);
+    res.status(500).json({ error: 'Unable to verify faculty account.' });
   }
 });
 

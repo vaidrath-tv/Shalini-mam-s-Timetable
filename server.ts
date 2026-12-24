@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { ensureLocalSchemaReady } from './src/db/index.ts';
 import apiRouter from './src/server/routes.ts';
 import { ensurePermanentLeadershipAccounts } from './src/server/seed.ts';
+import { migratePendingGoogleAccounts } from './src/server/googleAccountService.ts';
 import { startEventLifecycleScheduler } from './src/server/improvementsRoutes.ts';
 import { startExamReminderScheduler } from './src/server/examService.ts';
 
@@ -17,6 +18,9 @@ async function startServer() {
   // Fail fast at startup if the persistent database is missing or unreachable (no PGlite fallback in production).
   await ensureLocalSchemaReady();
   await ensurePermanentLeadershipAccounts();
+  await migratePendingGoogleAccounts().catch((err) => {
+    console.warn('[auth] Pending Google account migration warning:', err instanceof Error ? err.message : err);
+  });
 
   const app = express();
   const httpServer = http.createServer(app);
