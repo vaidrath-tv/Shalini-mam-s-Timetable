@@ -41,6 +41,13 @@ import {
   PRINCIPAL_EMAIL,
 } from '../lib/passwordPolicy';
 import { AnimatedModal, useToast } from './MotionPrimitives';
+import {
+  BulkAssignSectionCsvModal,
+  BulkAssignSectionModal,
+  RecalculateYearsModal,
+  StudentAcademicOverrideModal,
+} from './StudentAcademicToolsModal';
+import { formatAcademicReviewStatusLabel, formatYearOfStudyLabel } from '../lib/studentYear';
 
 interface UserManagementModuleProps {
   user: AuthUser;
@@ -264,6 +271,10 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
   const [selectedUserIds, setSelectedUserIds] = useState<Set<number>>(new Set());
   const [bulkUserConfirm, setBulkUserConfirm] = useState<'ACTIVATE' | 'DEACTIVATE' | 'DELETE' | null>(null);
   const [bulkBusy, setBulkBusy] = useState(false);
+  const [showRecalcYearsModal, setShowRecalcYearsModal] = useState(false);
+  const [overrideTarget, setOverrideTarget] = useState<ManagedUser | null>(null);
+  const [showBulkSectionModal, setShowBulkSectionModal] = useState(false);
+  const [showBulkSectionCsvModal, setShowBulkSectionCsvModal] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -587,7 +598,7 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
             temporaryPassword?: string;
             usedDefaultPassword?: boolean;
             deliveryStatus?: 'EMAILED' | 'SHOW_ONCE' | 'DEFAULT_POLICY';
-            tempPasswordExpiresAt?: string;
+            tempPasswordExpiresAt?: string | null;
             roomAllocation?: AutoRoomAllocationResult | null;
           }
         >('/api/users', {
@@ -607,7 +618,7 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
         }
         const deliveryNote =
           created.deliveryStatus === 'DEFAULT_POLICY'
-            ? 'Provisioned with the institutional default password (expires in 72 hours; forced change at first login).'
+            ? 'Provisioned with the institutional default password (does not expire; users can change it anytime from My Profile > Security).'
             : created.deliveryStatus === 'EMAILED'
             ? 'A 72-hour one-time password was emailed to their college address.'
             : created.temporaryPassword
@@ -803,7 +814,7 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
         mustResetPassword: boolean;
         usedDefaultPassword?: boolean;
         deliveryStatus?: 'EMAILED' | 'SHOW_ONCE' | 'DEFAULT_POLICY';
-        tempPasswordExpiresAt?: string;
+        tempPasswordExpiresAt?: string | null;
         temporaryPassword?: string;
       }>(`/api/users/${resetTarget.id}/reset-password`, {
         method: 'POST',
@@ -828,7 +839,7 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
         resetForceOnly
           ? `Flagged ${resetTarget.fullName} for mandatory password reset on next sign-in.`
           : res.deliveryStatus === 'DEFAULT_POLICY'
-          ? `Reset ${resetTarget.fullName} using the institutional default password policy (expires in 72 hours; forced change at next sign-in).`
+          ? `Reset ${resetTarget.fullName} to the institutional default password (does not expire; optional change anytime from My Profile > Security).`
           : res.deliveryStatus === 'EMAILED'
           ? `A 72-hour one-time password was emailed to ${resetTarget.email}. Mandatory change on next sign-in is enabled.`
           : `Issued a 72-hour one-time password for ${resetTarget.fullName}. Mandatory change on next sign-in is enabled.`
@@ -838,9 +849,14 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
           u.id === resetTarget.id
             ? {
                 ...u,
-                mustResetPassword: true,
+                mustResetPassword: resetForceOnly ? true : Boolean(res.mustResetPassword),
+                usingDefaultPassword: Boolean(res.usedDefaultPassword),
                 passwordNotSet: false,
-                tempPasswordExpiresAt: res.tempPasswordExpiresAt ?? u.tempPasswordExpiresAt,
+                tempPasswordExpiresAt: resetForceOnly
+                  ? u.tempPasswordExpiresAt
+                  : res.usedDefaultPassword
+                  ? null
+                  : res.tempPasswordExpiresAt ?? u.tempPasswordExpiresAt,
               }
             : u
         )
@@ -1439,6 +1455,22 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
           </button>
           <button
             type="button"
+            onClick={() => setShowRecalcYearsModal(true)}
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-sky-200 dark:border-sky-800/70 bg-white dark:bg-[#111C2E] hover:bg-sky-50 dark:hover:bg-sky-950/30 text-sky-800 dark:text-sky-300 text-xs font-semibold transition-colors cursor-pointer"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            Recalculate Years
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowBulkSectionCsvModal(true)}
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111C2E] hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold transition-colors cursor-pointer"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5" />
+            Assign Sections CSV
+          </button>
+          <button
+            type="button"
             onClick={handleExportCsv}
             className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111C2E] hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-medium transition-colors cursor-pointer"
           >
@@ -1607,7 +1639,14 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
           <span className="font-semibold text-amber-900 dark:text-amber-300">
             {selectedUserIds.size} account(s) selected
           </span>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowBulkSectionModal(true)}
+              className="px-3 py-1.5 rounded-lg bg-[#0F294A] dark:bg-sky-600 text-white font-semibold cursor-pointer"
+            >
+              Assign Section
+            </button>
             <button
               type="button"
               onClick={() => setBulkUserConfirm('ACTIVATE')}
@@ -1785,11 +1824,32 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
                         {isStudentOrCr && sec
                           ? ` · Sem ${sec.semester}-${sec.name}${u.labBatch ? ` · Batch ${u.labBatch}` : ''}`
                           : isStudentOrCr && u.semester
-                          ? ` · Sem ${u.semester}`
+                          ? ` · Sem ${u.semester} · No Section`
                           : u.maxWeeklyHours && u.role !== 'NON_FACULTY'
                           ? ` · Workload ${u.assignedHours ?? 0}/${u.maxWeeklyHours} hrs`
                           : ''}
                       </div>
+                      {isStudentOrCr && (
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-1.5">
+                          <span>
+                            {u.joiningYear ? `Join ${u.joiningYear}` : 'Join —'}
+                            {u.yearOfStudy ? ` · ${formatYearOfStudyLabel(u.yearOfStudy)}` : ''}
+                          </span>
+                          {u.academicReviewStatus && u.academicReviewStatus !== 'VALID' && (
+                            <span
+                              className={`font-semibold ${
+                                u.academicReviewStatus === 'OVERRIDDEN'
+                                  ? 'text-purple-700 dark:text-purple-300'
+                                  : u.academicReviewStatus === 'COMPLETION_REVIEW'
+                                  ? 'text-amber-700 dark:text-amber-300'
+                                  : 'text-rose-600 dark:text-rose-400'
+                              }`}
+                            >
+                              · {formatAcademicReviewStatusLabel(u.academicReviewStatus)}
+                            </span>
+                          )}
+                        </div>
+                      )}
                       {!isStudentOrCr && u.assignedSubjects && u.assignedSubjects.length > 0 && (
                         <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate max-w-[240px]">
                           {u.assignedSubjects.slice(0, 2).join(', ')}
@@ -1835,6 +1895,8 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
                           <span className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">· OTP expired</span>
                         ) : u.mustResetPassword ? (
                           <span className="text-[11px] text-amber-700 dark:text-amber-400">· Reset pending</span>
+                        ) : u.usingDefaultPassword ? (
+                          <span className="text-[11px] text-sky-700 dark:text-sky-400">· Default password</span>
                         ) : null}
                       </div>
                       {effectiveStatus === 'PENDING_APPROVAL' &&
@@ -1902,14 +1964,24 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
                               </button>
                             )}
                             {effectiveStatus !== 'PENDING_APPROVAL' && isStudentOrCr && (
-                              <button
-                                type="button"
-                                onClick={() => handleToggleCR(u)}
-                                title={u.role === 'CR' ? 'Remove CR privileges' : 'Assign CR privileges'}
-                                className="px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-slate-700 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
-                              >
-                                {u.role === 'CR' ? 'Remove CR' : 'Assign CR'}
-                              </button>
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => setOverrideTarget(u)}
+                                  title="Override year, semester, branch, or section (lateral entry / transfer / year-back / branch change)"
+                                  className="px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-slate-700 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                                >
+                                  Year/Override
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleCR(u)}
+                                  title={u.role === 'CR' ? 'Remove CR privileges' : 'Assign CR privileges'}
+                                  className="px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-slate-700 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                                >
+                                  {u.role === 'CR' ? 'Remove CR' : 'Assign CR'}
+                                </button>
+                              </>
                             )}
                             <button
                               type="button"
@@ -3602,6 +3674,46 @@ export const UserManagementModule: React.FC<UserManagementModuleProps> = ({
           </div>
         </div>
       </AnimatedModal>
+
+      <RecalculateYearsModal
+        open={showRecalcYearsModal}
+        onClose={() => setShowRecalcYearsModal(false)}
+        onApplied={() => {
+          loadUsers();
+          onRefreshWorkspace?.();
+        }}
+      />
+
+      <StudentAcademicOverrideModal
+        student={overrideTarget}
+        reference={reference}
+        onClose={() => setOverrideTarget(null)}
+        onSaved={() => {
+          loadUsers();
+          onRefreshWorkspace?.();
+        }}
+      />
+
+      <BulkAssignSectionModal
+        open={showBulkSectionModal}
+        studentIds={Array.from(selectedUserIds)}
+        reference={reference}
+        onClose={() => setShowBulkSectionModal(false)}
+        onApplied={() => {
+          setSelectedUserIds(new Set());
+          loadUsers();
+          onRefreshWorkspace?.();
+        }}
+      />
+
+      <BulkAssignSectionCsvModal
+        open={showBulkSectionCsvModal}
+        onClose={() => setShowBulkSectionCsvModal(false)}
+        onApplied={() => {
+          loadUsers();
+          onRefreshWorkspace?.();
+        }}
+      />
     </div>
   );
 };

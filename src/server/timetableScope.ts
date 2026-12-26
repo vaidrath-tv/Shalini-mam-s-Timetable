@@ -38,6 +38,8 @@ export interface ScopeTimetableResult<T extends ScopeableTimetableEntry> {
   forcedFacultyId: number | null;
   taughtSectionIds: number[];
   forbiddenReason: string | null;
+  missingFields?: Array<'branch' | 'semester' | 'section'>;
+  missingMessage?: string | null;
 }
 
 const EXAM_ENTRY_TYPES = new Set(['CIE', 'CCE', 'SEE', 'CLASS_TEST', 'EXAM']);
@@ -75,7 +77,8 @@ export function getFacultyTaughtSectionIds(params: {
 /**
  * Central server-side timetable entry scoping enforcing VVCE SmartCampus role rules:
  * - STUDENT / CR: ignores sectionId/departmentId/semester/facultyId/roomId/labBatch query params;
- *   forces ONLY actor.sectionId (and actor.labBatch for LAB entries when assigned; all batches of own section if unassigned).
+ *   requires branch (departmentId), semester, AND sectionId. If any is missing, returns empty
+ *   entries + structured missingFields/missingMessage instead of another section's timetable.
  * - NON_FACULTY: never sees exam entries or class timetable details (returns empty).
  * - FACULTY: defaults to own teaching timetable + sections they teach; explicit sectionId allowed ONLY if taught by them.
  * - HOD / DEPT_ADMIN: own department only; cross-department params ignored/blocked.
@@ -114,27 +117,40 @@ export function scopeTimetableEntriesForUser<T extends ScopeableTimetableEntry>(
     };
   }
 
-  // 1. STUDENT / CR — strictly locked to own section (and own labBatch when assigned)
+  // 1. STUDENT / CR — strictly locked to own branch, semester, AND section (never show another section)
   if (isStudentOrCr) {
-    if (!actor.sectionId) {
+    const missingFields: Array<'branch' | 'semester' | 'section'> = [];
+    if (!actor.departmentId) missingFields.push('branch');
+    if (!actor.semester) missingFields.push('semester');
+    if (!actor.sectionId) missingFields.push('section');
+
+    if (missingFields.length > 0) {
+      const labelMap = { branch: 'branch', semester: 'semester', section: 'section' } as const;
+      const list = missingFields.map((f) => labelMap[f]);
+      const joined =
+        list.length === 1
+          ? list[0]
+          : list.length === 2
+          ? `${list[0]} and ${list[1]}`
+          : `${list[0]}, ${list[1]}, and ${list[2]}`;
       return {
         entries: [],
-        forcedSectionId: null,
+        forcedSectionId: actor.sectionId ?? null,
         forcedFacultyId: null,
         taughtSectionIds: [],
         forbiddenReason: null,
+        missingFields,
+        missingMessage: `Your timetable is not available yet because your ${joined} ${
+          missingFields.length === 1 ? 'is' : 'are'
+        } not assigned. Please contact VVCE Administration.`,
       };
     }
 
     const userBatch = actor.labBatch ? String(actor.labBatch).trim() : '';
     let filtered = allEntries.filter((e) => {
       if (e.sectionId !== actor.sectionId) return false;
-      if (EXAM_ENTRY_TYPES.has(String(e.entryType || '').toUpperCase())) {
-        if (actor.departmentId && e.departmentId !== actor.departmentId) return false;
-        if (actor.semester && e.semester !== actor.semester) return false;
-      }
-      // Lab batch filtering: if student has an assigned batch, show empty/shared or matching batch only.
-      // If unassigned, show all batches for their own section (paired with UI banner).
+      if (e.departmentId !== actor.departmentId) return false;
+      if (e.semester !== actor.semester) return false;
       if (userBatch && e.labBatch && e.labBatch !== userBatch) {
         return false;
       }
@@ -154,6 +170,11 @@ export function scopeTimetableEntriesForUser<T extends ScopeableTimetableEntry>(
       forcedFacultyId: null,
       taughtSectionIds: [],
       forbiddenReason: null,
+      missingFields: [],
+      missingMessage:
+        filtered.length === 0
+          ? 'No timetable has been published yet for your assigned branch, semester, and section.'
+          : null,
     };
   }
 

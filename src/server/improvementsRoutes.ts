@@ -1508,16 +1508,39 @@ router.post('/admin/promotion/apply', requireAuth, requireRoles(...ADMIN_ROLES),
         afterAcademicYear = academicYear;
       }
 
-      // Update user record
-      await db
-        .update(users)
-        .set({
-          semester: afterSemester,
-          sectionId: afterSectionId,
-          academicYear: afterAcademicYear,
-          accountStatus: afterAccountStatus,
-        })
-        .where(eq(users.id, s.userId));
+      // Update user record (sync yearOfStudy & mark lastPromotedAcademicYear so recalculation never double-promotes)
+      const [existingStuRow] = await db
+        .select({ preferences: users.preferences })
+        .from(users)
+        .where(eq(users.id, s.userId))
+        .limit(1);
+      const stuPrefs = ((existingStuRow?.preferences as Record<string, unknown>) || {});
+      const prevAssign = (stuPrefs.academicAssignment as Record<string, unknown> | undefined) || {};
+      const hasAcademicOverride = prevAssign.manualOverride === true;
+
+      if (!hasAcademicOverride || s.manualOverride) {
+        const nextYearOfStudy = afterSemester ? Math.ceil(afterSemester / 2) : null;
+        await db
+          .update(users)
+          .set({
+            semester: afterSemester,
+            yearOfStudy: nextYearOfStudy,
+            sectionId: afterSectionId,
+            academicYear: afterAcademicYear,
+            accountStatus: afterAccountStatus,
+            academicReviewStatus: s.finalOutcome === 'GRADUATED' ? 'COMPLETION_REVIEW' : hasAcademicOverride ? 'OVERRIDDEN' : 'VALID',
+            preferences: {
+              ...stuPrefs,
+              academicAssignment: {
+                ...prevAssign,
+                lastPromotedAcademicYear: nextAcademicYear,
+                lastPromotionRunId: runRow.id,
+                updatedAt: new Date().toISOString(),
+              },
+            },
+          })
+          .where(eq(users.id, s.userId));
+      }
 
       // Record full semester academic history entry (preserving backlog subjects for supplementary exams)
       const [record] = await db

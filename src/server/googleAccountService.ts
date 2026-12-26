@@ -1,10 +1,22 @@
 import { eq, sql } from 'drizzle-orm';
 import { db } from '../db/index.ts';
-import { departments, users } from '../db/schema.ts';
+import { academicYears, departments, users } from '../db/schema.ts';
 import {
   BLOCKED_PERSONAL_EMAIL_MESSAGE,
   isAllowedCollegeEmail,
+  verifyPassword,
 } from './auth.ts';
+import {
+  isDefaultPasswordEligibleRole,
+  readConfiguredDefaultUserPassword,
+  resolveDefaultPasswordPatchForRole,
+} from './passwordService.ts';
+import {
+  computeStudentAcademicAssignment,
+  normalizeAcademicTerm,
+  parseAcademicYearStart,
+  type AcademicTerm,
+} from '../lib/studentYear.ts';
 
 export interface StudentBranchMapping {
   departmentCode: string;
@@ -195,20 +207,33 @@ export type MinimalUserRecord = {
   fullName: string;
   role: string;
   departmentId: number | null;
+  joiningYear?: number | null;
+  yearOfStudy?: number | null;
+  semester?: number | null;
+  sectionId?: number | null;
+  academicReviewStatus?: string | null;
   academicYear: string | null;
   avatarUrl: string | null;
   passwordHash: string | null;
+  tempPasswordExpiresAt?: Date | string | null;
   accountStatus: string;
   active: boolean;
   mustResetPassword: boolean;
   preferences: unknown;
 };
 
+export interface AcademicPeriodLookup {
+  label: string;
+  startYear: number | null;
+  term: AcademicTerm;
+}
+
 export interface GoogleAccountRepo<TUser extends MinimalUserRecord = MinimalUserRecord> {
   findByEmailIgnoreCase: (normalizedEmail: string) => Promise<TUser | null>;
   findByPrnIgnoreCase: (normalizedPrnUpper: string) => Promise<TUser | null>;
   findByUid: (uid: string) => Promise<TUser | null>;
   findDepartmentIdByCode: (departmentCode: string) => Promise<number | null>;
+  findCurrentAcademicPeriod?: () => Promise<AcademicPeriodLookup | null>;
   updateUser: (
     id: number,
     patch: Partial<{
@@ -218,7 +243,14 @@ export interface GoogleAccountRepo<TUser extends MinimalUserRecord = MinimalUser
       role: 'STUDENT' | 'CR' | 'FACULTY' | 'UNASSIGNED';
       prn: string | null;
       departmentId: number | null;
+      joiningYear: number | null;
+      yearOfStudy: number | null;
+      semester: number | null;
+      academicReviewStatus: string | null;
       academicYear: string | null;
+      passwordHash: string | null;
+      mustResetPassword: boolean;
+      tempPasswordExpiresAt: Date | null;
       accountStatus: 'ACTIVE' | 'PENDING_APPROVAL';
       active: boolean;
       preferences: Record<string, unknown>;
@@ -233,11 +265,16 @@ export interface GoogleAccountRepo<TUser extends MinimalUserRecord = MinimalUser
     prn: string | null;
     employeeId: null;
     departmentId: number | null;
+    joiningYear?: number | null;
+    yearOfStudy?: number | null;
+    semester?: number | null;
+    academicReviewStatus?: string | null;
     academicYear: string | null;
-    passwordHash: null;
+    passwordHash: string | null;
+    tempPasswordExpiresAt?: Date | null;
     accountStatus: 'ACTIVE' | 'PENDING_APPROVAL';
     active: boolean;
-    mustResetPassword: false;
+    mustResetPassword: boolean;
     preferences: Record<string, unknown>;
   }) => Promise<TUser>;
 }
@@ -272,6 +309,20 @@ const defaultRepo: GoogleAccountRepo<typeof users.$inferSelect> = {
       .limit(1);
     return rows[0]?.id ?? null;
   },
+  async findCurrentAcademicPeriod() {
+    const rows = await db
+      .select()
+      .from(academicYears)
+      .orderBy(sql`${academicYears.isCurrent} DESC`, sql`${academicYears.startDate} DESC`, sql`${academicYears.id} DESC`)
+      .limit(1);
+    const current = rows[0];
+    if (!current) return null;
+    return {
+      label: current.label,
+      startYear: parseAcademicYearStart(current.label),
+      term: normalizeAcademicTerm(current.currentTerm),
+    };
+  },
   async updateUser(id, patch) {
     const [updated] = await db.update(users).set(patch).where(eq(users.id, id)).returning();
     return updated;
@@ -288,10 +339,15 @@ const defaultRepo: GoogleAccountRepo<typeof users.$inferSelect> = {
         prn: data.prn,
         employeeId: null,
         departmentId: data.departmentId,
-        passwordHash: null,
+        joiningYear: data.joiningYear ?? null,
+        yearOfStudy: data.yearOfStudy ?? null,
+        semester: data.semester ?? null,
+        academicReviewStatus: data.academicReviewStatus ?? null,
+        passwordHash: data.passwordHash,
+        tempPasswordExpiresAt: data.tempPasswordExpiresAt ?? null,
         accountStatus: data.accountStatus,
         active: data.active,
-        mustResetPassword: false,
+        mustResetPassword: data.mustResetPassword,
         tokenVersion: 1,
         academicYear: data.academicYear,
         preferences: data.preferences,
@@ -489,6 +545,14 @@ export async function migratePendingGoogleAccounts(): Promise<{
     const patch = classifyPendingGoogleAccount(row, resolvedDeptId, nowIso);
     if (!patch) continue;
 
+    const defaultPwdPatch = resolveDefaultPasswordPatchForRole({
+      role: patch.role,
+      existingPasswordHash: row.passwordHash,
+    });
+    const nextPrefs = defaultPwdPatch
+      ? { ...patch.preferences, usingDefaultPassword: true }
+      : patch.preferences;
+
     await db
       .update(users)
       .set({
@@ -498,7 +562,8 @@ export async function migratePendingGoogleAccounts(): Promise<{
         prn: patch.prn,
         departmentId: patch.departmentId,
         academicYear: patch.academicYear,
-        preferences: patch.preferences,
+        preferences: nextPrefs,
+        ...(defaultPwdPatch || {}),
       })
       .where(eq(users.id, row.id));
 
@@ -511,6 +576,121 @@ export async function migratePendingGoogleAccounts(): Promise<{
     activatedStudents,
     activatedBasicFaculty,
   };
+}
+
+/**
+ * Idempotent startup backfill for DEFAULT_USER_PASSWORD on STUDENT, CR, and FACULTY accounts:
+ * 1) Passwordless accounts receive the hashed default with NO expiry and mustResetPassword = false.
+ * 2) Existing accounts still using DEFAULT_USER_PASSWORD (including previously expired or forced-reset ones)
+ *    have their expiry and forced-reset flags cleared, while keeping their existing passwordHash untouched.
+ * - Never overwrites any user-set password.
+ * - Never clears expiry/reset on random one-time passwords or password reset links.
+ * - Never touches Principal, Dean, HOD, College Admin, Dept Admin, or Non-Faculty accounts.
+ * - Never logs the password value.
+ */
+export async function backfillDefaultPasswordsForExistingAccounts(
+  envPassword: string | undefined = process.env.DEFAULT_USER_PASSWORD
+): Promise<{
+  configured: boolean;
+  scanned: number;
+  updated: number;
+  clearedExpired: number;
+}> {
+  const configuredDefault = readConfiguredDefaultUserPassword(envPassword);
+  if (!configuredDefault) {
+    return { configured: false, scanned: 0, updated: 0, clearedExpired: 0 };
+  }
+
+  const eligiblePasswordlessRows = await db
+    .select({
+      id: users.id,
+      role: users.role,
+      passwordHash: users.passwordHash,
+      preferences: users.preferences,
+    })
+    .from(users)
+    .where(
+      sql`${users.role} IN ('STUDENT', 'CR', 'FACULTY') AND (${users.passwordHash} IS NULL OR TRIM(${users.passwordHash}) = '')`
+    );
+
+  let updated = 0;
+  for (const row of eligiblePasswordlessRows) {
+    const patch = resolveDefaultPasswordPatchForRole({
+      role: row.role,
+      existingPasswordHash: row.passwordHash,
+      envPassword,
+    });
+    if (!patch) continue;
+    const prevPrefs =
+      row.preferences && typeof row.preferences === 'object'
+        ? { ...(row.preferences as Record<string, unknown>) }
+        : {};
+    prevPrefs.usingDefaultPassword = true;
+    await db
+      .update(users)
+      .set({
+        ...patch,
+        preferences: prevPrefs,
+      })
+      .where(
+        sql`${users.id} = ${row.id} AND (${users.passwordHash} IS NULL OR TRIM(${users.passwordHash}) = '')`
+      );
+    updated += 1;
+  }
+
+  // Also clear expiry & forced-reset on existing Student/CR/Faculty accounts still using the default password
+  const flaggedRows = await db
+    .select({
+      id: users.id,
+      role: users.role,
+      passwordHash: users.passwordHash,
+      mustResetPassword: users.mustResetPassword,
+      tempPasswordExpiresAt: users.tempPasswordExpiresAt,
+      preferences: users.preferences,
+    })
+    .from(users)
+    .where(
+      sql`${users.role} IN ('STUDENT', 'CR', 'FACULTY')
+          AND ${users.passwordHash} IS NOT NULL
+          AND TRIM(${users.passwordHash}) <> ''
+          AND (${users.mustResetPassword} = true OR ${users.tempPasswordExpiresAt} IS NOT NULL)`
+    );
+
+  let clearedExpired = 0;
+  for (const row of flaggedRows) {
+    if (!verifyPassword(configuredDefault, row.passwordHash)) continue;
+    const prevPrefs =
+      row.preferences && typeof row.preferences === 'object'
+        ? { ...(row.preferences as Record<string, unknown>) }
+        : {};
+    prevPrefs.usingDefaultPassword = true;
+    await db
+      .update(users)
+      .set({
+        mustResetPassword: false,
+        tempPasswordExpiresAt: null,
+        preferences: prevPrefs,
+      })
+      .where(eq(users.id, row.id));
+    clearedExpired += 1;
+  }
+
+  return {
+    configured: true,
+    scanned: eligiblePasswordlessRows.length + flaggedRows.length,
+    updated,
+    clearedExpired,
+  };
+}
+
+export async function listPasswordlessEligibleUserCount(): Promise<number> {
+  const rows = await db
+    .select({ id: users.id })
+    .from(users)
+    .where(
+      sql`${users.role} IN ('STUDENT', 'CR', 'FACULTY') AND (${users.passwordHash} IS NULL OR TRIM(${users.passwordHash}) = '')`
+    );
+  return rows.length;
 }
 
 /**
@@ -532,6 +712,8 @@ export async function resolveGoogleSignInAccount<TUser extends MinimalUserRecord
     fullName?: string | null;
     avatarUrl?: string | null;
     emailVerified?: boolean | null;
+    envDefaultPassword?: string | undefined;
+    currentAcademicPeriod?: AcademicPeriodLookup | null;
   },
   repo: GoogleAccountRepo<TUser> = defaultRepo as unknown as GoogleAccountRepo<TUser>
 ): Promise<ResolveGoogleAccountResult<TUser>> {
@@ -616,7 +798,14 @@ export async function resolveGoogleSignInAccount<TUser extends MinimalUserRecord
       role: 'STUDENT' | 'CR' | 'FACULTY' | 'UNASSIGNED';
       prn: string | null;
       departmentId: number | null;
+      joiningYear: number | null;
+      yearOfStudy: number | null;
+      semester: number | null;
+      academicReviewStatus: string | null;
       academicYear: string | null;
+      passwordHash: string | null;
+      mustResetPassword: boolean;
+      tempPasswordExpiresAt: Date | null;
       accountStatus: 'ACTIVE' | 'PENDING_APPROVAL';
       active: boolean;
       preferences: Record<string, unknown>;
@@ -704,6 +893,38 @@ export async function resolveGoogleSignInAccount<TUser extends MinimalUserRecord
       patch.preferences = existingPrefs;
     }
 
+    // Backfill DEFAULT_USER_PASSWORD (no expiry, no forced change) ONLY if this existing
+    // STUDENT/CR/FACULTY account has NO password set yet. NEVER overwrite an existing password!
+    // If an existing STUDENT/CR/FACULTY account is still on the default with an old expiry/forced-reset
+    // flag, clear those flags while leaving passwordHash untouched.
+    const effectiveRole = patch.role || existing.role;
+    const defaultPwdPatch = resolveDefaultPasswordPatchForRole({
+      role: effectiveRole,
+      existingPasswordHash: existing.passwordHash,
+      envPassword: params.envDefaultPassword,
+    });
+    if (defaultPwdPatch) {
+      patch.passwordHash = defaultPwdPatch.passwordHash;
+      patch.mustResetPassword = false;
+      patch.tempPasswordExpiresAt = null;
+      const targetPrefs = patch.preferences ? { ...patch.preferences } : { ...existingPrefs };
+      targetPrefs.usingDefaultPassword = true;
+      patch.preferences = targetPrefs;
+    } else if (
+      existing.passwordHash &&
+      isDefaultPasswordEligibleRole(effectiveRole) &&
+      (existing.mustResetPassword || existing.tempPasswordExpiresAt)
+    ) {
+      const configuredDefault = readConfiguredDefaultUserPassword(params.envDefaultPassword);
+      if (configuredDefault && verifyPassword(configuredDefault, existing.passwordHash)) {
+        patch.mustResetPassword = false;
+        patch.tempPasswordExpiresAt = null;
+        const targetPrefs = patch.preferences ? { ...patch.preferences } : { ...existingPrefs };
+        targetPrefs.usingDefaultPassword = true;
+        patch.preferences = targetPrefs;
+      }
+    }
+
     const updated =
       Object.keys(patch).length > 0 ? await repo.updateUser(existing.id, patch) : existing;
 
@@ -755,13 +976,40 @@ export async function resolveGoogleSignInAccount<TUser extends MinimalUserRecord
         : `Department record "${parsed.departmentCode}" not found. Branch left blank for admin assignment.`
       : null;
 
+    const period =
+      params.currentAcademicPeriod !== undefined
+        ? params.currentAcademicPeriod
+        : repo.findCurrentAcademicPeriod
+        ? await repo.findCurrentAcademicPeriod()
+        : null;
+    const yearEval = period?.startYear
+      ? computeStudentAcademicAssignment({
+          joiningYear: parsed.joiningYear,
+          currentAcademicYearStart: period.startYear,
+          currentTerm: period.term,
+          parsedDepartmentId: resolvedDeptId,
+          existingSectionId: null,
+        })
+      : null;
+
     const preferences: Record<string, unknown> = {
       joiningYear: parsed.joiningYear,
+      ...(yearEval
+        ? {
+            academicAssignment: {
+              manualOverride: false,
+              lastAssignedAcademicYear: period?.label || null,
+              lastAssignedTerm: period?.term || null,
+              reviewReason: yearEval.reviewReason,
+              updatedAt: nowIso,
+            },
+          }
+        : {}),
       pendingOnboarding: {
         isStudentPattern: true,
-        needsAdminReview: needsBranchAssignment,
+        needsAdminReview: needsBranchAssignment || yearEval?.status === 'COMPLETION_REVIEW' || yearEval?.status === 'ADMIN_REVIEW',
         needsBranchAssignment,
-        reviewReason,
+        reviewReason: reviewReason || yearEval?.reviewReason || null,
         prn: parsed.prn,
         joiningYear: parsed.joiningYear,
         branchCode: parsed.branchCode,
@@ -781,6 +1029,15 @@ export async function resolveGoogleSignInAccount<TUser extends MinimalUserRecord
       },
     };
 
+    const studentDefaultPwd = resolveDefaultPasswordPatchForRole({
+      role: 'STUDENT',
+      existingPasswordHash: null,
+      envPassword: params.envDefaultPassword,
+    });
+    if (studentDefaultPwd) {
+      preferences.usingDefaultPassword = true;
+    }
+
     const created = await repo.createPendingUser({
       uid: cleanUid,
       email: normalizedEmail,
@@ -790,8 +1047,13 @@ export async function resolveGoogleSignInAccount<TUser extends MinimalUserRecord
       prn: parsed.prn,
       employeeId: null,
       departmentId: resolvedDeptId,
-      academicYear: parsed.academicYear,
-      passwordHash: null,
+      joiningYear: parsed.joiningYear,
+      yearOfStudy: yearEval?.yearOfStudy ?? null,
+      semester: yearEval?.semester ?? null,
+      academicReviewStatus: yearEval?.status ?? null,
+      academicYear: period?.label || parsed.academicYear,
+      passwordHash: studentDefaultPwd ? studentDefaultPwd.passwordHash : null,
+      tempPasswordExpiresAt: null,
       accountStatus: 'ACTIVE',
       active: true,
       mustResetPassword: false,
@@ -841,6 +1103,15 @@ export async function resolveGoogleSignInAccount<TUser extends MinimalUserRecord
     },
   };
 
+  const facultyDefaultPwd = resolveDefaultPasswordPatchForRole({
+    role: 'FACULTY',
+    existingPasswordHash: null,
+    envPassword: params.envDefaultPassword,
+  });
+  if (facultyDefaultPwd) {
+    preferences.usingDefaultPassword = true;
+  }
+
   const created = await repo.createPendingUser({
     uid: cleanUid,
     email: normalizedEmail,
@@ -851,7 +1122,8 @@ export async function resolveGoogleSignInAccount<TUser extends MinimalUserRecord
     employeeId: null,
     departmentId: null,
     academicYear: null,
-    passwordHash: null,
+    passwordHash: facultyDefaultPwd ? facultyDefaultPwd.passwordHash : null,
+    tempPasswordExpiresAt: null,
     accountStatus: 'ACTIVE',
     active: true,
     mustResetPassword: false,

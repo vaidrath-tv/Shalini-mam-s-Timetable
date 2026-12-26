@@ -31,12 +31,16 @@ export interface AuthUser {
   role: UserRole;
   authorizedRoles?: UserRole[];
   departmentId: number | null;
+  joiningYear?: number | null;
+  yearOfStudy?: number | null;
+  academicReviewStatus?: 'VALID' | 'COMPLETION_REVIEW' | 'ADMIN_REVIEW' | 'OVERRIDDEN' | 'UNPARSED' | null;
   semester: number | null;
   sectionId: number | null;
   labBatch: string | null;
   academicYear: string | null;
   mustResetPassword: boolean;
   tempPasswordExpiresAt?: string | null;
+  usingDefaultPassword?: boolean;
   passwordNotSet?: boolean;
   facultyVerified?: boolean;
   isBasicFaculty?: boolean;
@@ -110,6 +114,22 @@ export interface ManagedUser {
   role: UserRole;
   authorizedRoles?: UserRole[];
   departmentId: number | null;
+  joiningYear?: number | null;
+  yearOfStudy?: number | null;
+  academicReviewStatus?: 'VALID' | 'COMPLETION_REVIEW' | 'ADMIN_REVIEW' | 'OVERRIDDEN' | 'UNPARSED' | null;
+  academicAssignment?: {
+    manualOverride?: boolean;
+    overrideFields?: Array<'year' | 'semester' | 'branch' | 'section'>;
+    overrideReason?: string | null;
+    overriddenBy?: number | null;
+    overriddenAt?: string | null;
+    lastAssignedAcademicYear?: string | null;
+    lastAssignedTerm?: 'ODD' | 'EVEN' | null;
+    lastPromotedAcademicYear?: string | null;
+    lastPromotionRunId?: number | null;
+    reviewReason?: string | null;
+    updatedAt?: string | null;
+  } | null;
   semester: number | null;
   sectionId: number | null;
   labBatch: string | null;
@@ -126,6 +146,7 @@ export interface ManagedUser {
   canManageEvents?: boolean;
   mustResetPassword?: boolean;
   tempPasswordExpiresAt?: string | null;
+  usingDefaultPassword?: boolean;
   passwordNotSet?: boolean;
   facultyVerified?: boolean;
   isBasicFaculty?: boolean;
@@ -137,7 +158,6 @@ export interface ManagedUser {
   lastLoginAt?: string | null;
   isDemo: boolean;
   googleLinked?: boolean;
-  joiningYear?: number | null;
   pendingOnboarding?: {
     suggestedBatch?: string | null;
     suggestedBranch?: string | null;
@@ -582,7 +602,14 @@ export type RequestRoutingConfig = Record<string, string>;
 
 export interface ReferenceData {
   departments: Department[];
-  academicYears: Array<{ id: number; label: string; startDate: string; endDate: string; isCurrent: boolean }>;
+  academicYears: Array<{
+    id: number;
+    label: string;
+    startDate: string;
+    endDate: string;
+    currentTerm?: 'ODD' | 'EVEN';
+    isCurrent: boolean;
+  }>;
   sections: Section[];
   subjects: Subject[];
   rooms: Room[];

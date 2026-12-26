@@ -1474,10 +1474,11 @@ router.get('/admin/academic-setup', requireAuth, requireRoles(...ADMIN_ROLES), a
 
 router.post('/admin/academic-years', requireAuth, requireRoles(...TOP_ADMIN_ROLES), async (req: AuthRequest, res: Response) => {
   try {
-    const { label, startDate, endDate, isCurrent } = req.body || {};
+    const { label, startDate, endDate, isCurrent, currentTerm } = req.body || {};
     if (!label?.trim() || !startDate || !endDate) {
       return res.status(400).json({ error: 'Label, start date, and end date are required.' });
     }
+    const safeTerm = String(currentTerm || 'ODD').trim().toUpperCase() === 'EVEN' ? 'EVEN' : 'ODD';
     if (isCurrent) {
       await db.update(academicYears).set({ isCurrent: false });
     }
@@ -1487,6 +1488,7 @@ router.post('/admin/academic-years', requireAuth, requireRoles(...TOP_ADMIN_ROLE
         label: String(label).trim(),
         startDate: String(startDate),
         endDate: String(endDate),
+        currentTerm: safeTerm,
         isCurrent: Boolean(isCurrent),
       })
       .returning();
@@ -1496,7 +1498,7 @@ router.post('/admin/academic-years', requireAuth, requireRoles(...TOP_ADMIN_ROLE
       action: 'CREATE_ACADEMIC_YEAR',
       entityType: 'academic_year',
       entityId: created.id,
-      summary: `Created academic year ${created.label} (${created.startDate} to ${created.endDate}).`,
+      summary: `Created academic year ${created.label} (${created.startDate} to ${created.endDate}, ${created.currentTerm} term).`,
     });
 
     res.status(201).json(created);
@@ -1509,7 +1511,13 @@ router.post('/admin/academic-years', requireAuth, requireRoles(...TOP_ADMIN_ROLE
 router.patch('/admin/academic-years/:id', requireAuth, requireRoles(...TOP_ADMIN_ROLES), async (req: AuthRequest, res: Response) => {
   try {
     const id = Number(req.params.id);
-    const { label, startDate, endDate, isCurrent } = req.body || {};
+    const { label, startDate, endDate, isCurrent, currentTerm } = req.body || {};
+    const safeTerm =
+      currentTerm !== undefined
+        ? String(currentTerm).trim().toUpperCase() === 'EVEN'
+          ? 'EVEN'
+          : 'ODD'
+        : undefined;
     if (isCurrent) {
       await db.update(academicYears).set({ isCurrent: false });
     }
@@ -1519,6 +1527,7 @@ router.patch('/admin/academic-years/:id', requireAuth, requireRoles(...TOP_ADMIN
         ...(label ? { label: String(label).trim() } : {}),
         ...(startDate ? { startDate: String(startDate) } : {}),
         ...(endDate ? { endDate: String(endDate) } : {}),
+        ...(safeTerm !== undefined ? { currentTerm: safeTerm } : {}),
         ...(isCurrent !== undefined ? { isCurrent: Boolean(isCurrent) } : {}),
       })
       .where(eq(academicYears.id, id))
@@ -1530,7 +1539,7 @@ router.patch('/admin/academic-years/:id', requireAuth, requireRoles(...TOP_ADMIN
       action: 'UPDATE_ACADEMIC_YEAR',
       entityType: 'academic_year',
       entityId: id,
-      summary: `Updated academic year ${updated.label}${updated.isCurrent ? ' (set as current)' : ''}.`,
+      summary: `Updated academic year ${updated.label} (${updated.currentTerm} term)${updated.isCurrent ? ' (set as current)' : ''}.`,
     });
 
     res.json(updated);

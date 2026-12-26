@@ -193,12 +193,16 @@ export interface AuthenticatedUser {
   role: UserRole;
   authorizedRoles: UserRole[];
   departmentId: number | null;
+  joiningYear?: number | null;
+  yearOfStudy?: number | null;
+  academicReviewStatus?: string | null;
   semester: number | null;
   sectionId: number | null;
   labBatch: string | null;
   academicYear: string | null;
   mustResetPassword: boolean;
   tempPasswordExpiresAt: string | null;
+  usingDefaultPassword?: boolean;
   passwordNotSet: boolean;
   facultyVerified: boolean;
   isBasicFaculty: boolean;
@@ -547,11 +551,14 @@ export function toAuthenticatedUser(row: typeof users.$inferSelect): Authenticat
   delete safePrefs.secondaryRoles;
   delete safePrefs.readNotificationIds;
   delete safePrefs.adminApprovedPersonalEmail;
+  delete safePrefs.usingDefaultPassword;
 
   const primaryRole = row.role as UserRole;
   const authorizedRoles = deriveAuthorizedRoles(primaryRole, rawPrefs.secondaryRoles);
   const isBasicFaculty = primaryRole === 'FACULTY' && rawPrefs.facultyVerified === false;
   const facultyVerified = primaryRole === 'FACULTY' ? rawPrefs.facultyVerified !== false : true;
+  const isEligibleDefaultRole = primaryRole === 'STUDENT' || primaryRole === 'CR' || primaryRole === 'FACULTY';
+  const usingDefaultPassword = Boolean(rawPrefs.usingDefaultPassword) && isEligibleDefaultRole;
 
   return {
     id: row.id,
@@ -565,12 +572,16 @@ export function toAuthenticatedUser(row: typeof users.$inferSelect): Authenticat
     role: primaryRole,
     authorizedRoles,
     departmentId: row.departmentId ?? null,
+    joiningYear: row.joiningYear ?? (typeof rawPrefs.joiningYear === 'number' ? rawPrefs.joiningYear : null),
+    yearOfStudy: row.yearOfStudy ?? null,
+    academicReviewStatus: row.academicReviewStatus ?? null,
     semester: row.semester ?? null,
     sectionId: row.sectionId ?? null,
     labBatch: row.labBatch ?? null,
     academicYear: row.academicYear ?? '2026-27',
     mustResetPassword: row.mustResetPassword,
     tempPasswordExpiresAt: row.tempPasswordExpiresAt ? new Date(row.tempPasswordExpiresAt).toISOString() : null,
+    usingDefaultPassword,
     passwordNotSet: !row.passwordHash,
     facultyVerified,
     isBasicFaculty,

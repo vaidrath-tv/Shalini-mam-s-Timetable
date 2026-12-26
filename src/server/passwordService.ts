@@ -178,35 +178,85 @@ export function isDefaultPasswordEligibleRole(role: string | null | undefined): 
 }
 
 /**
- * Constant-time check comparing a candidate password against DEFAULT_USER_PASSWORD.
+ * Reads DEFAULT_USER_PASSWORD verbatim (case-sensitive).
+ * Treats missing or whitespace-only values as unset; never alters case or internal/surrounding characters
+ * of a configured password so matching is strictly exact.
+ */
+export function readConfiguredDefaultUserPassword(
+  envPassword: string | undefined = process.env.DEFAULT_USER_PASSWORD
+): string | null {
+  if (typeof envPassword !== 'string') return null;
+  if (envPassword.trim().length === 0) return null;
+  return envPassword;
+}
+
+/**
+ * Constant-time, exact, case-sensitive check comparing a candidate password against DEFAULT_USER_PASSWORD.
  * Uses SHA-256 digests so buffer lengths always match and the secret value is never exposed.
  */
 export function isPasswordMatchingDefault(
   candidate: string | null | undefined,
   envPassword: string | undefined = process.env.DEFAULT_USER_PASSWORD
 ): boolean {
-  const configured = typeof envPassword === 'string' ? envPassword.trim() : '';
+  const configured = readConfiguredDefaultUserPassword(envPassword);
   if (!configured || typeof candidate !== 'string' || !candidate) return false;
   const candDigest = crypto.createHash('sha256').update(candidate).digest();
   const envDigest = crypto.createHash('sha256').update(configured).digest();
   return crypto.timingSafeEqual(candDigest, envDigest);
 }
 
+export interface DefaultPasswordPatch {
+  passwordHash: string;
+  mustResetPassword: false;
+  tempPasswordExpiresAt: null;
+}
+
+/**
+ * Builds a password patch using DEFAULT_USER_PASSWORD for a NEW or PASSWORDLESS
+ * STUDENT, CR, or FACULTY account.
+ * - Default passwords NEVER expire and do NOT force a password change at first login.
+ * - Never overwrites an existing password.
+ * - Never applies to Principal, Dean, HOD, College Admin, Dept Admin, or Non-Faculty.
+ * - Returns null when DEFAULT_USER_PASSWORD is not configured, role is excluded, or a password already exists.
+ */
+export function resolveDefaultPasswordPatchForRole(params: {
+  role: string | null | undefined;
+  existingPasswordHash?: string | null;
+  envPassword?: string | undefined;
+}): DefaultPasswordPatch | null {
+  if (params.existingPasswordHash && params.existingPasswordHash.trim().length > 0) {
+    return null;
+  }
+  if (!isDefaultPasswordEligibleRole(params.role)) {
+    return null;
+  }
+  const configured = readConfiguredDefaultUserPassword(params.envPassword);
+  if (!configured) {
+    return null;
+  }
+  return {
+    passwordHash: hashPassword(configured),
+    mustResetPassword: false,
+    tempPasswordExpiresAt: null,
+  };
+}
+
 export interface InitialAccountPasswordResolution {
   password: string;
   passwordMode: 'CUSTOM' | 'DEFAULT' | 'GENERATED';
   usedDefaultPassword: boolean;
-  expiresAt: Date;
-  mustResetPassword: true;
+  expiresAt: Date | null;
+  mustResetPassword: boolean;
 }
 
 /**
- * Resolves the temporary initial/reset password for newly created or admin-reset accounts:
+ * Resolves the initial/reset password for newly created or admin-reset accounts:
  * - Never returns or logs DEFAULT_USER_PASSWORD.
- * - Uses DEFAULT_USER_PASSWORD ONLY for STUDENT, CR, and FACULTY when configured in the server environment.
+ * - Uses DEFAULT_USER_PASSWORD verbatim (case-sensitive) ONLY for STUDENT, CR, and FACULTY when configured:
+ *   never expires (`expiresAt: null`) and does NOT force a change (`mustResetPassword: false`).
  * - Always excludes Principal, Dean, HOD, College Admin, Dept Admin, Non-Faculty, and other roles.
- * - Falls back to a unique random 14-char one-time password when DEFAULT_USER_PASSWORD is unset.
- * - Always enforces mustResetPassword: true and a 72-hour expiry.
+ * - Falls back to a unique random 14-char one-time password (72-hour expiry, forced change) when
+ *   DEFAULT_USER_PASSWORD is unset or the role is excluded.
  */
 export function resolveInitialAccountPassword(params: {
   role: string;
@@ -215,7 +265,10 @@ export function resolveInitialAccountPassword(params: {
   nowMs?: number;
 }): InitialAccountPasswordResolution {
   const expiresAt = issueOneTimePasswordExpiry(params.nowMs);
-  const supplied = typeof params.suppliedAdminPassword === 'string' ? params.suppliedAdminPassword.trim() : '';
+  const supplied =
+    typeof params.suppliedAdminPassword === 'string' && params.suppliedAdminPassword.trim().length > 0
+      ? params.suppliedAdminPassword
+      : '';
   if (supplied) {
     return {
       password: supplied,
@@ -228,14 +281,14 @@ export function resolveInitialAccountPassword(params: {
 
   const envValue =
     params.envPassword !== undefined ? params.envPassword : process.env.DEFAULT_USER_PASSWORD;
-  const trimmedDefault = typeof envValue === 'string' ? envValue.trim() : '';
-  if (trimmedDefault && isDefaultPasswordEligibleRole(params.role)) {
+  const configuredDefault = readConfiguredDefaultUserPassword(envValue);
+  if (configuredDefault && isDefaultPasswordEligibleRole(params.role)) {
     return {
-      password: trimmedDefault,
+      password: configuredDefault,
       passwordMode: 'DEFAULT',
       usedDefaultPassword: true,
-      expiresAt,
-      mustResetPassword: true,
+      expiresAt: null,
+      mustResetPassword: false,
     };
   }
 
@@ -256,12 +309,11 @@ export async function deliverDefaultPasswordNoticeEmail(params: {
   to: string;
   recipientName: string;
   loginId: string;
-  expiresAt: Date;
+  expiresAt?: Date | null;
   heading: string;
   subject: string;
   intro: string;
 }): Promise<OneTimeDeliveryResult> {
-  const expiryLabel = params.expiresAt.toUTCString();
   const textBody = [
     `Dear ${params.recipientName},`,
     '',
@@ -269,10 +321,9 @@ export async function deliverDefaultPasswordNoticeEmail(params: {
     '',
     `Login ID: ${params.loginId}`,
     `College Email: ${params.to}`,
-    `Password Policy: Use the institutional initial password provided by VVCE Administration.`,
-    `Expires At: ${expiryLabel} (${ONE_TIME_PASSWORD_TTL_HOURS} hours from issue)`,
+    'Password Policy: Use the institutional default password provided by VVCE Administration. It does not expire.',
     '',
-    'For security, you must set a new personal password different from the default at first sign-in.',
+    'For your security, you can change your password anytime from My Profile > Security.',
   ].join('\n');
 
   const htmlBody = buildAccountEmailHtml({
@@ -283,10 +334,9 @@ export async function deliverDefaultPasswordNoticeEmail(params: {
       { label: 'Login ID', value: params.loginId },
       { label: 'College Email', value: params.to },
       { label: 'Initial Password', value: 'Provided by VVCE Administration (not sent by email)' },
-      { label: 'Expires At', value: `${expiryLabel} (${ONE_TIME_PASSWORD_TTL_HOURS}h)` },
+      { label: 'Expiry', value: 'Does not expire' },
     ],
-    footerNote:
-      'For security, you must choose a new personal password different from the default at first sign-in.',
+    footerNote: 'For your security, you can change your password anytime from My Profile > Security.',
   });
 
   const mailRes = await sendMail({

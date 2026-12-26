@@ -28,6 +28,7 @@ import {
   HelpCircle,
   History,
   Home,
+  KeyRound,
   Layers,
   LayoutDashboard,
   LogOut,
@@ -77,7 +78,7 @@ import {
   type AppRouteState,
 } from './lib/routeHistory';
 import { checkStrongPassword, generateStrongPassword } from './lib/passwordPolicy';
-import { signOutGoogle } from './lib/firebase';
+import { isGoogleAuthConfigured, signInWithGoogleIdentity, signOutGoogle } from './lib/firebase';
 import { DEFAULT_VVCE_LOGO, VVCELogo } from './components/VVCELogo';
 import { SplashLoader } from './components/SplashLoader';
 import { OfflineIndicator, PWAInstallButton, useOnlineStatus } from './components/PWAControls';
@@ -192,6 +193,7 @@ export default function App() {
   const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
 
   // Mandatory first-login password change state
+  const [forcePassMethod, setForcePassMethod] = useState<'PASSWORD' | 'GOOGLE'>('PASSWORD');
   const [forceCurPass, setForceCurPass] = useState('');
   const [forceNewPass, setForceNewPass] = useState('');
   const [forceConfirmPass, setForceConfirmPass] = useState('');
@@ -201,6 +203,8 @@ export default function App() {
   const [forceCopied, setForceCopied] = useState(false);
   const [forcePassErr, setForcePassErr] = useState<string | null>(null);
   const [forcePassSaving, setForcePassSaving] = useState(false);
+  const [profileInitialTab, setProfileInitialTab] = useState<'OVERVIEW' | 'SECURITY'>('OVERVIEW');
+  const [defaultPwdReminderDismissed, setDefaultPwdReminderDismissed] = useState(false);
 
   // Theme state (defaults to Light; user can optionally select Dark or System)
   const [theme, setTheme] = useState<'light' | 'dark' | 'system'>(() => {
@@ -470,6 +474,13 @@ export default function App() {
     setForceShowNew(false);
     setForceCopied(false);
     setForcePassErr(null);
+    setProfileInitialTab('OVERVIEW');
+    try {
+      const dismissKey = `vvce_dismiss_default_pwd_${authUser.id}_${authUser.lastLoginAt || ''}`;
+      setDefaultPwdReminderDismissed(window.sessionStorage.getItem(dismissKey) === '1');
+    } catch {
+      setDefaultPwdReminderDismissed(false);
+    }
     const savedTheme = authUser.preferences?.theme;
     if (savedTheme === 'light' || savedTheme === 'dark' || savedTheme === 'system') {
       setTheme(savedTheme);
@@ -498,6 +509,8 @@ export default function App() {
     setUser(null);
     setActiveRoleView('STUDENT');
     setActiveNav('dashboard');
+    setProfileInitialTab('OVERVIEW');
+    setDefaultPwdReminderDismissed(false);
     setSelectedDeptId(null);
     setSelectedFacultyId(null);
     setReference(EMPTY_REFERENCE);
@@ -1008,6 +1021,43 @@ export default function App() {
       setForcePassErr('New password and confirmation do not match.');
       return;
     }
+    if (forcePassMethod === 'GOOGLE') {
+      if (!isGoogleAuthConfigured) {
+        setForcePassErr('Google re-verification is currently unavailable. Please use your initial password instead.');
+        return;
+      }
+      setForcePassSaving(true);
+      try {
+        const { idToken } = await signInWithGoogleIdentity();
+        const res = await apiFetch<{ updated: boolean; csrfToken?: string | null; user?: AuthUser }>(
+          '/api/auth/set-password-google',
+          {
+            method: 'POST',
+            body: JSON.stringify({ idToken, newPassword: forceNewPass }),
+          }
+        );
+        if (res.csrfToken) {
+          setCsrfToken(res.csrfToken);
+        }
+        setUser((prev) => (res.user ? res.user : prev ? { ...prev, mustResetPassword: false } : prev));
+        setForceCurPass('');
+        setForceNewPass('');
+        setForceConfirmPass('');
+        setForceWasGenerated(false);
+        setForceCopied(false);
+      } catch (err) {
+        const rawMsg = err instanceof Error ? err.message : '';
+        if (rawMsg.includes('popup-closed-by-user')) {
+          setForcePassErr('Google re-verification window was closed before completion.');
+        } else {
+          setForcePassErr(rawMsg || 'Unable to update password via Google.');
+        }
+      } finally {
+        setForcePassSaving(false);
+      }
+      return;
+    }
+
     if (forceNewPass === forceCurPass) {
       setForcePassErr('New password must differ from your current password.');
       return;
@@ -1358,6 +1408,52 @@ export default function App() {
             </div>
           )}
 
+          {/* NON-BLOCKING DISMISSIBLE REMINDER FOR DEFAULT PASSWORD */}
+          {user.usingDefaultPassword &&
+            !user.mustResetPassword &&
+            !defaultPwdReminderDismissed &&
+            activeNav !== 'profile' && (
+              <div className="bg-sky-50 dark:bg-sky-950/40 border-b border-sky-200 dark:border-sky-800/80 px-4 sm:px-6 py-2">
+                <div className="max-w-7xl mx-auto flex items-center justify-between gap-3 text-xs text-sky-900 dark:text-sky-200">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <KeyRound className="w-3.5 h-3.5 text-sky-700 dark:text-sky-400 shrink-0" />
+                    <span className="truncate sm:whitespace-normal">
+                      You are using the default password. You can change it anytime in{' '}
+                      <strong>My Profile &rarr; Security</strong>.
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProfileInitialTab('SECURITY');
+                        navigateTo('profile');
+                      }}
+                      className="px-2.5 py-1 rounded-md bg-sky-700 hover:bg-sky-800 dark:bg-sky-500 dark:hover:bg-sky-400 text-white dark:text-slate-950 font-semibold whitespace-nowrap cursor-pointer"
+                    >
+                      Change Password
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Dismiss reminder"
+                      onClick={() => {
+                        setDefaultPwdReminderDismissed(true);
+                        try {
+                          const dismissKey = `vvce_dismiss_default_pwd_${user.id}_${user.lastLoginAt || ''}`;
+                          window.sessionStorage.setItem(dismissKey, '1');
+                        } catch {
+                          // ignore storage errors
+                        }
+                      }}
+                      className="p-1 rounded-md text-sky-700 dark:text-sky-300 hover:bg-sky-200/60 dark:hover:bg-sky-900/60 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
           {/* FIRST-LOGIN CHANGE PASSWORD BANNER */}
           {user.mustResetPassword && activeNav !== 'profile' && (
             <div className="bg-amber-50 dark:bg-amber-950/50 border-b border-amber-200 dark:border-amber-800 px-4 sm:px-6 py-2.5">
@@ -1635,6 +1731,7 @@ export default function App() {
                     user={effectiveUser}
                     branding={branding}
                     reference={reference}
+                    initialTab={profileInitialTab}
                     onUserUpdated={setUser}
                     onOpenCreateAccount={isAdmin ? openCreateAccount : undefined}
                     onOpenRequests={() => navigateTo('requests')}
@@ -1710,31 +1807,69 @@ export default function App() {
                   </div>
                 </div>
                 <p className="mt-3 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                  For your security, choose a strong password with at least 8 characters, including uppercase, lowercase, a number, and a symbol.
+                  For your security, choose a new strong personal password (different from the default) with at least 8 characters, including uppercase, lowercase, a number, and a symbol.
                 </p>
-                <form onSubmit={handleMandatoryPasswordChange} className="mt-4 space-y-3">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                      Current Password
-                    </label>
-                    <div className="relative">
-                      <input
-                        type={forceShowCur ? 'text' : 'password'}
-                        required
-                        value={forceCurPass}
-                        onChange={(e) => setForceCurPass(e.target.value)}
-                        autoComplete="current-password"
-                        className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-3 pr-10 py-2 text-sm text-slate-900 dark:text-white"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setForceShowCur((v) => !v)}
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
-                      >
-                        {forceShowCur ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                      </button>
-                    </div>
+                {isGoogleAuthConfigured && (
+                  <div className="mt-3 grid grid-cols-2 gap-1 rounded-lg bg-slate-100 dark:bg-slate-800 p-1 text-[11px] font-semibold">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setForcePassMethod('PASSWORD');
+                        setForcePassErr(null);
+                      }}
+                      className={`rounded-md py-1.5 transition-colors cursor-pointer ${
+                        forcePassMethod === 'PASSWORD'
+                          ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                          : 'text-slate-500 dark:text-slate-400 hover:text-slate-700'
+                      }`}
+                    >
+                      Use Initial Password
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setForcePassMethod('GOOGLE');
+                        setForcePassErr(null);
+                      }}
+                      className={`rounded-md py-1.5 transition-colors cursor-pointer ${
+                        forcePassMethod === 'GOOGLE'
+                          ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                          : 'text-slate-500 dark:text-slate-400 hover:text-slate-700'
+                      }`}
+                    >
+                      Verify with Google
+                    </button>
                   </div>
+                )}
+                <form onSubmit={handleMandatoryPasswordChange} className="mt-4 space-y-3">
+                  {forcePassMethod === 'PASSWORD' ? (
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                        Current / Initial Password
+                      </label>
+                      <div className="relative">
+                        <input
+                          type={forceShowCur ? 'text' : 'password'}
+                          required
+                          value={forceCurPass}
+                          onChange={(e) => setForceCurPass(e.target.value)}
+                          autoComplete="current-password"
+                          className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-3 pr-10 py-2 text-sm text-slate-900 dark:text-white"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setForceShowCur((v) => !v)}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                        >
+                          {forceShowCur ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="rounded-lg border border-sky-200 dark:border-sky-800/70 bg-sky-50/70 dark:bg-sky-950/30 px-3 py-2 text-[11px] text-sky-900 dark:text-sky-200">
+                      When you click Save below, you will be asked to re-verify your college Google account (<strong>{user.email}</strong>) to set your new password.
+                    </div>
+                  )}
                   <div>
                     <div className="flex items-center justify-between mb-1">
                       <label className="text-xs font-medium text-slate-700 dark:text-slate-300">

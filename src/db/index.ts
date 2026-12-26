@@ -698,6 +698,12 @@ ALTER TABLE "rooms" ADD COLUMN IF NOT EXISTS "building_id" integer REFERENCES "b
 ALTER TABLE "rooms" ADD COLUMN IF NOT EXISTS "floor_id" integer REFERENCES "building_floors"("id") ON DELETE restrict;
 ALTER TABLE "rooms" ADD COLUMN IF NOT EXISTS "status" text DEFAULT 'AVAILABLE' NOT NULL;
 ALTER TABLE "rooms" ADD COLUMN IF NOT EXISTS "notes" text DEFAULT '';
+
+-- Migration 007: Academic term & student year-of-study columns (safe, preserves all existing data)
+ALTER TABLE "academic_years" ADD COLUMN IF NOT EXISTS "current_term" text DEFAULT 'ODD' NOT NULL;
+ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "joining_year" integer;
+ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "year_of_study" integer;
+ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "academic_review_status" text;
 `;
 
 export async function ensureLocalSchemaReady(): Promise<void> {

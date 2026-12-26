@@ -244,7 +244,14 @@ export const AdminSchedulingTools: React.FC<AdminSchedulingToolsProps> = ({
   // =========================================================================
   const [setupTab, setSetupTab] = useState<'YEARS' | 'TIMINGS' | 'BLOCKS'>('YEARS');
   const [setupData, setSetupData] = useState<{
-    academicYears: Array<{ id: number; label: string; startDate: string; endDate: string; isCurrent: boolean }>;
+    academicYears: Array<{
+      id: number;
+      label: string;
+      startDate: string;
+      endDate: string;
+      currentTerm?: 'ODD' | 'EVEN';
+      isCurrent: boolean;
+    }>;
     semestersSummary: Array<{ semester: number; timingGroup: string; sectionCount: number; totalStudents: number }>;
     timings: TimingConfig[];
     schedulingSettings?: { buildingTravelTimeMinutes: number; preferHomeBuilding: boolean; defaultMaxSubjects?: number };
@@ -258,7 +265,13 @@ export const AdminSchedulingTools: React.FC<AdminSchedulingToolsProps> = ({
   const [defaultMaxSubjects, setDefaultMaxSubjects] = useState<number>(2);
   const [savingBuildingSettings, setSavingBuildingSettings] = useState(false);
   const [showYearModal, setShowYearModal] = useState(false);
-  const [yearForm, setYearForm] = useState({ label: '2027-28', startDate: '2027-08-01', endDate: '2028-05-31', isCurrent: false });
+  const [yearForm, setYearForm] = useState({
+    label: '2027-28',
+    startDate: '2027-08-01',
+    endDate: '2028-05-31',
+    currentTerm: 'ODD' as 'ODD' | 'EVEN',
+    isCurrent: false,
+  });
   const [savingYear, setSavingYear] = useState(false);
   const [showBlockModal, setShowBlockModal] = useState(false);
   const [blockForm, setBlockForm] = useState({
@@ -275,7 +288,14 @@ export const AdminSchedulingTools: React.FC<AdminSchedulingToolsProps> = ({
     setLoadingSetup(true);
     try {
       const data = await apiFetch<{
-        academicYears: Array<{ id: number; label: string; startDate: string; endDate: string; isCurrent: boolean }>;
+        academicYears: Array<{
+          id: number;
+          label: string;
+          startDate: string;
+          endDate: string;
+          currentTerm?: 'ODD' | 'EVEN';
+          isCurrent: boolean;
+        }>;
         semestersSummary: Array<{ semester: number; timingGroup: string; sectionCount: number; totalStudents: number }>;
         timings: TimingConfig[];
         schedulingSettings?: { buildingTravelTimeMinutes: number; preferHomeBuilding: boolean; defaultMaxSubjects?: number };
@@ -565,6 +585,20 @@ export const AdminSchedulingTools: React.FC<AdminSchedulingToolsProps> = ({
       onRefresh();
     } catch (err) {
       toast.error('Failed to activate academic year', err instanceof Error ? err.message : undefined);
+    }
+  };
+
+  const handleSetYearTerm = async (id: number, label: string, currentTerm: 'ODD' | 'EVEN') => {
+    try {
+      await apiFetch(`/api/admin/academic-years/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ currentTerm }),
+      });
+      toast.success(`${label} set to ${currentTerm} term`);
+      await loadAcademicSetup();
+      onRefresh();
+    } catch (err) {
+      toast.error('Failed to update term', err instanceof Error ? err.message : undefined);
     }
   };
 
@@ -1559,25 +1593,41 @@ export const AdminSchedulingTools: React.FC<AdminSchedulingToolsProps> = ({
               {setupData.academicYears.map((yr) => (
                 <div
                   key={yr.id}
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 p-3 flex items-center justify-between gap-3"
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 p-3 flex flex-wrap items-center justify-between gap-3"
                 >
                   <div>
-                    <div className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                    <div className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2 flex-wrap">
                       {yr.label}
                       {yr.isCurrent && (
                         <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
                           Current
                         </span>
                       )}
+                      <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                        {yr.currentTerm === 'EVEN' ? 'Even Term' : 'Odd Term'}
+                      </span>
                     </div>
                     <div className="text-xs text-slate-500 mt-0.5 tabular-nums">
                       {yr.startDate} → {yr.endDate}
                     </div>
                   </div>
-                  {!yr.isCurrent && isTopAdmin && (
-                    <PressableButton variant="secondary" onClick={() => handleSetCurrentYear(yr.id, yr.label)}>
-                      Set Active
-                    </PressableButton>
+                  {isTopAdmin && (
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <select
+                        aria-label={`Term for ${yr.label}`}
+                        value={yr.currentTerm === 'EVEN' ? 'EVEN' : 'ODD'}
+                        onChange={(e) => handleSetYearTerm(yr.id, yr.label, e.target.value === 'EVEN' ? 'EVEN' : 'ODD')}
+                        className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs font-medium"
+                      >
+                        <option value="ODD">Odd Term (Sem 1/3/5/7)</option>
+                        <option value="EVEN">Even Term (Sem 2/4/6/8)</option>
+                      </select>
+                      {!yr.isCurrent && (
+                        <PressableButton variant="secondary" onClick={() => handleSetCurrentYear(yr.id, yr.label)}>
+                          Set Active
+                        </PressableButton>
+                      )}
+                    </div>
                   )}
                 </div>
               ))}
@@ -1966,6 +2016,17 @@ export const AdminSchedulingTools: React.FC<AdminSchedulingToolsProps> = ({
                 className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
               />
             </div>
+          </div>
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1">Current Term</label>
+            <select
+              value={yearForm.currentTerm}
+              onChange={(e) => setYearForm((f) => ({ ...f, currentTerm: e.target.value === 'EVEN' ? 'EVEN' : 'ODD' }))}
+              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
+            >
+              <option value="ODD">Odd Term (Sem 1, 3, 5, 7)</option>
+              <option value="EVEN">Even Term (Sem 2, 4, 6, 8)</option>
+            </select>
           </div>
           <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-200">
             <input

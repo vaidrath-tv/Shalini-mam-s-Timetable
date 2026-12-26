@@ -177,17 +177,41 @@ export const TimetableModule: React.FC<TimetableModuleProps> = ({
     const idx = new Date().getDay();
     return idx === 0 ? 'MON' : DAYS[Math.min(5, idx - 1)];
   });
-  const [sectionId, setSectionId] = useState<number>(user.sectionId || reference.sections[0]?.id || 0);
+  const [sectionId, setSectionId] = useState<number>(
+    isStudentOrCr ? user.sectionId || 0 : user.sectionId || reference.sections[0]?.id || 0
+  );
   const [labBatch, setLabBatch] = useState<string>(user.labBatch || 'ALL');
   const [facultyId, setFacultyId] = useState<number>(myFaculty?.id || reference.faculty[0]?.id || 0);
   const [roomId, setRoomId] = useState<number>(reference.rooms[0]?.id || 0);
   const [entryTypeFilter, setEntryTypeFilter] = useState<string>('ALL');
 
-  // Lock student/CR section & lab batch to their own assigned class
+  const studentMissingFields = useMemo(() => {
+    if (!isStudentOrCr) return [] as Array<'branch' | 'semester' | 'section'>;
+    const missing: Array<'branch' | 'semester' | 'section'> = [];
+    if (!user.departmentId) missing.push('branch');
+    if (!user.semester) missing.push('semester');
+    if (!user.sectionId) missing.push('section');
+    return missing;
+  }, [isStudentOrCr, user.departmentId, user.semester, user.sectionId]);
+
+  const studentMissingMessage = useMemo(() => {
+    if (studentMissingFields.length === 0) return null;
+    const joined =
+      studentMissingFields.length === 1
+        ? studentMissingFields[0]
+        : studentMissingFields.length === 2
+        ? `${studentMissingFields[0]} and ${studentMissingFields[1]}`
+        : `${studentMissingFields[0]}, ${studentMissingFields[1]}, and ${studentMissingFields[2]}`;
+    return `Your timetable is not available yet because your ${joined} ${
+      studentMissingFields.length === 1 ? 'is' : 'are'
+    } not assigned. Please contact VVCE Administration.`;
+  }, [studentMissingFields]);
+
+  // Lock student/CR section & lab batch strictly to their own assigned class (never fall back to another section)
   useEffect(() => {
     if (isStudentOrCr) {
-      const ownSecId = user.sectionId || reference.sections[0]?.id || 0;
-      if (ownSecId && sectionId !== ownSecId) setSectionId(ownSecId);
+      const ownSecId = user.sectionId || 0;
+      if (sectionId !== ownSecId) setSectionId(ownSecId);
       const ownBatch = user.labBatch || 'ALL';
       if (labBatch !== ownBatch) setLabBatch(ownBatch);
     } else if (!sectionId && reference.sections[0]?.id) {
@@ -317,20 +341,24 @@ export const TimetableModule: React.FC<TimetableModuleProps> = ({
   const [rcSubmitting, setRcSubmitting] = useState(false);
   const [rcError, setRcError] = useState<string | null>(null);
 
-  const currentSection = reference.sections.find((s) => s.id === sectionId) || reference.sections[0];
-  const currentDept = reference.departments.find(
-    (d) => d.id === (currentSection?.departmentId ?? user.departmentId)
-  );
+  const currentSection = isStudentOrCr
+    ? user.sectionId
+      ? reference.sections.find((s) => s.id === user.sectionId)
+      : undefined
+    : reference.sections.find((s) => s.id === sectionId) || reference.sections[0];
+  const currentDept = user.departmentId || currentSection?.departmentId
+    ? reference.departments.find((d) => d.id === (currentSection?.departmentId ?? user.departmentId))
+    : undefined;
   const activeTiming =
     reference.timings.find((t) => t.groupName === (currentSection?.timingGroup || 'B')) || reference.timings[0];
 
   const fixedStudentClassHeader = useMemo(() => {
-    const deptCode = currentDept?.code || currentSection?.departmentCode || 'VVCE';
+    const deptCode = currentDept?.code || currentSection?.departmentCode || 'Branch Unassigned';
     const sem = currentSection?.semester ?? user.semester;
     const secName = currentSection?.name;
     const parts: string[] = [deptCode];
-    if (sem) parts.push(`Sem ${sem}`);
-    if (secName) parts.push(`Sec ${secName}`);
+    parts.push(sem ? `Sem ${sem}` : 'Sem Unassigned');
+    parts.push(secName ? `Sec ${secName}` : 'Section Unassigned');
     if (user.labBatch) parts.push(`Batch ${user.labBatch}`);
     return parts.join(' · ');
   }, [currentDept, currentSection, user.semester, user.labBatch]);
@@ -405,8 +433,19 @@ export const TimetableModule: React.FC<TimetableModuleProps> = ({
     } else if (viewMode === 'ROOM') {
       list = list.filter((e) => e.roomId === roomId);
     } else {
-      const effectiveSecId = isStudentOrCr ? user.sectionId || sectionId : sectionId;
-      list = list.filter((e) => e.sectionId === effectiveSecId);
+      if (isStudentOrCr) {
+        if (studentMissingFields.length > 0 || !user.sectionId || !user.departmentId || !user.semester) {
+          return [];
+        }
+        list = list.filter(
+          (e) =>
+            e.sectionId === user.sectionId &&
+            e.departmentId === user.departmentId &&
+            e.semester === user.semester
+        );
+      } else {
+        list = list.filter((e) => e.sectionId === sectionId);
+      }
       const effectiveBatch = isStudentOrCr ? user.labBatch || 'ALL' : labBatch;
       if (effectiveBatch !== 'ALL') {
         list = list.filter((e) => !e.labBatch || e.labBatch === effectiveBatch);
@@ -416,7 +455,7 @@ export const TimetableModule: React.FC<TimetableModuleProps> = ({
       list = list.filter((e) => e.entryType === entryTypeFilter);
     }
     return list;
-  }, [entries, viewMode, sectionId, labBatch, facultyId, roomId, entryTypeFilter, isStudentOrCr, user.sectionId, user.labBatch]);
+  }, [entries, viewMode, sectionId, labBatch, facultyId, roomId, entryTypeFilter, isStudentOrCr, studentMissingFields.length, user.departmentId, user.semester, user.sectionId, user.labBatch]);
 
   const changeableEntries = useMemo(() => {
     if (isAdmin) return entries.filter((e) => !e.isCancelled);
@@ -1775,8 +1814,24 @@ export const TimetableModule: React.FC<TimetableModuleProps> = ({
         </div>
       )}
 
+      {/* CLEAR STUDENT MISSING ASSIGNMENT / UNPUBLISHED TIMETABLE MESSAGE */}
+      {isStudentOrCr && (viewMode === 'WEEKLY' || viewMode === 'DAILY') && (studentMissingMessage || filteredEntries.length === 0) && (
+        <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/80 dark:bg-amber-950/30 p-4 flex items-start gap-3">
+          <AlertTriangle className="w-5 h-5 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
+          <div className="space-y-1 text-xs">
+            <p className="font-bold text-amber-900 dark:text-amber-200">
+              {studentMissingMessage ? 'Timetable Pending Assignment' : 'No Timetable Published Yet'}
+            </p>
+            <p className="text-amber-800 dark:text-amber-300">
+              {studentMissingMessage ||
+                `No classes have been published yet for ${fixedStudentClassHeader}. No other section's timetable will be shown.`}
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* DAILY VIEW (Week-Aware + Enriched Lab Cards) */}
-      {viewMode === 'DAILY' && (() => {
+      {viewMode === 'DAILY' && !studentMissingMessage && (() => {
         const activeWeekDay =
           weekDays.find((wd) => wd.dayCode === selectedDay) ||
           visibleWeekDays[0] ||
@@ -1981,7 +2036,7 @@ export const TimetableModule: React.FC<TimetableModuleProps> = ({
       })()}
 
       {/* WEEKLY / FACULTY / ROOM MATRIX GRID (Week-Aware; Saturday shown ONLY when working) */}
-      {(viewMode === 'WEEKLY' || viewMode === 'FACULTY' || viewMode === 'ROOM') && (
+      {!(isStudentOrCr && studentMissingMessage) && (viewMode === 'WEEKLY' || viewMode === 'FACULTY' || viewMode === 'ROOM') && (
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111C2E] overflow-hidden">
           <div className="px-4 py-2.5 border-b border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-400">
             <span className="font-medium text-slate-700 dark:text-slate-300">

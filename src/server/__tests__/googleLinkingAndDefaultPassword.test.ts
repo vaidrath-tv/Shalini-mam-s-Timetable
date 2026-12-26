@@ -15,6 +15,8 @@ import {
   isDefaultPasswordEligibleRole,
   isOneTimePasswordExpired,
   isPasswordMatchingDefault,
+  readConfiguredDefaultUserPassword,
+  resolveDefaultPasswordPatchForRole,
   resolveInitialAccountPassword,
 } from '../passwordService.ts';
 import {
@@ -77,9 +79,14 @@ function createMemoryRepo(
         fullName: data.fullName,
         role: data.role,
         departmentId: data.departmentId,
+        joiningYear: data.joiningYear ?? null,
+        yearOfStudy: data.yearOfStudy ?? null,
+        semester: data.semester ?? null,
+        academicReviewStatus: data.academicReviewStatus ?? null,
         academicYear: data.academicYear,
         avatarUrl: data.avatarUrl,
         passwordHash: data.passwordHash,
+        tempPasswordExpiresAt: data.tempPasswordExpiresAt ?? null,
         accountStatus: data.accountStatus,
         active: data.active,
         mustResetPassword: data.mustResetPassword,
@@ -896,42 +903,51 @@ describe('Account linking & duplicate identifier checks', () => {
 describe('DEFAULT_USER_PASSWORD & forced password reset gate', () => {
   const MOCK_ENV_SECRET = 'TempInit!Test2026';
 
-  it('applies DEFAULT_USER_PASSWORD ONLY to STUDENT, CR, and FACULTY roles', () => {
+  it('applies DEFAULT_USER_PASSWORD ONLY to STUDENT, CR, and FACULTY roles and keeps 72h forced reset for all others', () => {
     expect(isDefaultPasswordEligibleRole('STUDENT')).toBe(true);
     expect(isDefaultPasswordEligibleRole('CR')).toBe(true);
     expect(isDefaultPasswordEligibleRole('FACULTY')).toBe(true);
 
+    const now = Date.UTC(2026, 0, 1, 10, 0, 0);
     for (const role of ['SUPER_ADMIN', 'COLLEGE_ADMIN', 'DEAN', 'DEPT_ADMIN', 'HOD', 'NON_FACULTY']) {
       expect(isDefaultPasswordEligibleRole(role)).toBe(false);
-      const res = resolveInitialAccountPassword({ role, envPassword: MOCK_ENV_SECRET });
+      const res = resolveInitialAccountPassword({ role, envPassword: MOCK_ENV_SECRET, nowMs: now });
       expect(res.usedDefaultPassword).toBe(false);
       expect(res.passwordMode).toBe('GENERATED');
       expect(res.password).not.toBe(MOCK_ENV_SECRET);
       expect(res.mustResetPassword).toBe(true);
+      expect(res.expiresAt).not.toBeNull();
+      expect(res.expiresAt!.getTime() - now).toBe(ONE_TIME_PASSWORD_TTL_MS);
     }
   });
 
-  it('forces reset and 72-hour expiry when DEFAULT_USER_PASSWORD is set for eligible roles', () => {
+  it('never expires and does not force reset when DEFAULT_USER_PASSWORD is set for eligible roles', () => {
     const now = Date.UTC(2026, 0, 1, 10, 0, 0);
-    const res = resolveInitialAccountPassword({
-      role: 'STUDENT',
-      envPassword: MOCK_ENV_SECRET,
-      nowMs: now,
-    });
-    expect(res.usedDefaultPassword).toBe(true);
-    expect(res.passwordMode).toBe('DEFAULT');
-    expect(res.mustResetPassword).toBe(true);
-    expect(res.expiresAt.getTime() - now).toBe(ONE_TIME_PASSWORD_TTL_MS);
-    expect(isOneTimePasswordExpired(res.expiresAt, now + ONE_TIME_PASSWORD_TTL_MS - 1000)).toBe(false);
-    expect(isOneTimePasswordExpired(res.expiresAt, now + ONE_TIME_PASSWORD_TTL_MS + 1000)).toBe(true);
+    for (const role of ['STUDENT', 'CR', 'FACULTY']) {
+      const res = resolveInitialAccountPassword({
+        role,
+        envPassword: MOCK_ENV_SECRET,
+        nowMs: now,
+      });
+      expect(res.usedDefaultPassword).toBe(true);
+      expect(res.passwordMode).toBe('DEFAULT');
+      expect(res.mustResetPassword).toBe(false);
+      expect(res.expiresAt).toBeNull();
+    }
   });
 
-  it('falls back to unique random one-time password when DEFAULT_USER_PASSWORD is unset', () => {
-    const a = resolveInitialAccountPassword({ role: 'STUDENT', envPassword: '' });
-    const b = resolveInitialAccountPassword({ role: 'STUDENT', envPassword: undefined });
+  it('keeps 72-hour expiry and forced reset on random one-time passwords when DEFAULT_USER_PASSWORD is unset', () => {
+    const now = Date.UTC(2026, 0, 1, 10, 0, 0);
+    const a = resolveInitialAccountPassword({ role: 'STUDENT', envPassword: '', nowMs: now });
+    const b = resolveInitialAccountPassword({ role: 'STUDENT', envPassword: undefined, nowMs: now });
     expect(a.usedDefaultPassword).toBe(false);
     expect(a.passwordMode).toBe('GENERATED');
     expect(b.passwordMode).toBe('GENERATED');
+    expect(a.mustResetPassword).toBe(true);
+    expect(a.expiresAt).not.toBeNull();
+    expect(a.expiresAt!.getTime() - now).toBe(ONE_TIME_PASSWORD_TTL_MS);
+    expect(isOneTimePasswordExpired(a.expiresAt, now + ONE_TIME_PASSWORD_TTL_MS - 1000)).toBe(false);
+    expect(isOneTimePasswordExpired(a.expiresAt, now + ONE_TIME_PASSWORD_TTL_MS + 1000)).toBe(true);
     expect(a.password).not.toBe(b.password);
     expect(a.password.length).toBeGreaterThanOrEqual(14);
   });
@@ -953,5 +969,282 @@ describe('DEFAULT_USER_PASSWORD & forced password reset gate', () => {
     expect(isPasswordResetExemptPath('/timetable')).toBe(false);
     expect(isPasswordResetExemptPath('/users')).toBe(false);
     expect(isPasswordResetExemptPath('/auth/profile')).toBe(false);
+  });
+
+  it('matches DEFAULT_USER_PASSWORD strictly verbatim and case-sensitively', () => {
+    expect(readConfiguredDefaultUserPassword('MockEnv!26')).toBe('MockEnv!26');
+    expect(readConfiguredDefaultUserPassword('   ')).toBeNull();
+    expect(readConfiguredDefaultUserPassword('')).toBeNull();
+    expect(readConfiguredDefaultUserPassword(undefined)).toBeNull();
+
+    expect(isPasswordMatchingDefault('MockEnv!26', 'MockEnv!26')).toBe(true);
+    expect(isPasswordMatchingDefault('mockenv!26', 'MockEnv!26')).toBe(false);
+    expect(isPasswordMatchingDefault('MockEnv!26 ', 'MockEnv!26')).toBe(false);
+    expect(isPasswordMatchingDefault(' MockEnv!26', 'MockEnv!26')).toBe(false);
+  });
+
+  it('resolveDefaultPasswordPatchForRole applies only to passwordless STUDENT, CR, and FACULTY with no expiry and no forced reset', () => {
+    for (const role of ['STUDENT', 'CR', 'FACULTY']) {
+      const patch = resolveDefaultPasswordPatchForRole({
+        role,
+        existingPasswordHash: null,
+        envPassword: MOCK_ENV_SECRET,
+      });
+      expect(patch).not.toBeNull();
+      expect(patch!.mustResetPassword).toBe(false);
+      expect(patch!.tempPasswordExpiresAt).toBeNull();
+      expect(verifyPassword(MOCK_ENV_SECRET, patch!.passwordHash)).toBe(true);
+      expect(verifyPassword(MOCK_ENV_SECRET.toLowerCase(), patch!.passwordHash)).toBe(false);
+
+      // Never overwrites an already-set password
+      expect(
+        resolveDefaultPasswordPatchForRole({
+          role,
+          existingPasswordHash: hashPassword('UserCustom!99'),
+          envPassword: MOCK_ENV_SECRET,
+        })
+      ).toBeNull();
+    }
+
+    for (const role of ['SUPER_ADMIN', 'COLLEGE_ADMIN', 'DEAN', 'DEPT_ADMIN', 'HOD', 'NON_FACULTY']) {
+      expect(
+        resolveDefaultPasswordPatchForRole({
+          role,
+          existingPasswordHash: null,
+          envPassword: MOCK_ENV_SECRET,
+        })
+      ).toBeNull();
+    }
+
+    // Returns null when env var is unset
+    expect(
+      resolveDefaultPasswordPatchForRole({
+        role: 'STUDENT',
+        existingPasswordHash: null,
+        envPassword: '',
+      })
+    ).toBeNull();
+  });
+
+  it('provisions hashed DEFAULT_USER_PASSWORD (no expiry, no forced reset) on new Google Student and Faculty accounts and derives year/semester without guessing section', async () => {
+    const { repo, rows } = createMemoryRepo();
+
+    const studentRes = await resolveGoogleSignInAccount(
+      {
+        uid: 'g-student-default-pw',
+        email: '25vvcecseaiml0042@vvce.ac.in',
+        fullName: 'Meera Nair',
+        emailVerified: true,
+        envDefaultPassword: MOCK_ENV_SECRET,
+        currentAcademicPeriod: { label: '2026-27', startYear: 2026, term: 'EVEN' },
+      },
+      repo
+    );
+
+    expect(studentRes.isNew).toBe(true);
+    expect(studentRes.user.role).toBe('STUDENT');
+    expect(studentRes.user.prn).toBe('25vvcecseaiml0042');
+    expect(studentRes.user.joiningYear).toBe(2025);
+    expect(studentRes.user.yearOfStudy).toBe(2);
+    expect(studentRes.user.semester).toBe(4);
+    expect(studentRes.user.sectionId ?? null).toBeNull(); // never guessed
+    expect(studentRes.user.academicReviewStatus).toBe('VALID');
+    expect(studentRes.user.academicYear).toBe('2026-27');
+    expect(studentRes.user.mustResetPassword).toBe(false);
+    expect(studentRes.user.tempPasswordExpiresAt).toBeNull();
+    expect((studentRes.user.preferences as Record<string, unknown>).usingDefaultPassword).toBe(true);
+    expect(verifyPassword(MOCK_ENV_SECRET, studentRes.user.passwordHash)).toBe(true);
+    expect(verifyPassword(MOCK_ENV_SECRET.toUpperCase(), studentRes.user.passwordHash)).toBe(false);
+
+    // Same user record is found by PRN + password lookup
+    const byPrn = rows.find((r) => r.prn === '25vvcecseaiml0042');
+    expect(byPrn?.id).toBe(studentRes.user.id);
+
+    const facultyRes = await resolveGoogleSignInAccount(
+      {
+        uid: 'g-faculty-default-pw',
+        email: 'new.faculty@vvce.ac.in',
+        fullName: 'Dr. Ravi Kumar',
+        emailVerified: true,
+        envDefaultPassword: MOCK_ENV_SECRET,
+      },
+      repo
+    );
+
+    expect(facultyRes.isNew).toBe(true);
+    expect(facultyRes.user.role).toBe('FACULTY');
+    expect(facultyRes.user.mustResetPassword).toBe(false);
+    expect(facultyRes.user.tempPasswordExpiresAt).toBeNull();
+    expect((facultyRes.user.preferences as Record<string, unknown>).usingDefaultPassword).toBe(true);
+    expect(verifyPassword(MOCK_ENV_SECRET, facultyRes.user.passwordHash)).toBe(true);
+  });
+
+  it('backfills default password on passwordless accounts, clears expiry/forced reset on accounts still on the default, keeps random OTP expiry intact, never overwrites user passwords, and never touches leadership/admin roles', async () => {
+    const customHash = hashPassword('MyPersonal!Pass88');
+    const expiredDefaultHash = hashPassword(MOCK_ENV_SECRET);
+    const randomOtpHash = hashPassword('RandomOtp!72hr');
+    const pastExpiry = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+    const { repo } = createMemoryRepo([
+      {
+        id: 301,
+        uid: 'g-existing-pwless',
+        prn: '26vvcecse0091',
+        employeeId: null,
+        email: '26vvcecse0091@vvce.ac.in',
+        fullName: 'Legacy Google Student',
+        role: 'STUDENT',
+        departmentId: 1,
+        academicYear: '2026-27',
+        avatarUrl: null,
+        passwordHash: null,
+        accountStatus: 'ACTIVE',
+        active: true,
+        mustResetPassword: false,
+        preferences: {},
+      },
+      {
+        id: 302,
+        uid: 'g-existing-haspw',
+        prn: '26vvcecse0092',
+        employeeId: null,
+        email: '26vvcecse0092@vvce.ac.in',
+        fullName: 'Student With Own Password',
+        role: 'STUDENT',
+        departmentId: 1,
+        academicYear: '2026-27',
+        avatarUrl: null,
+        passwordHash: customHash,
+        accountStatus: 'ACTIVE',
+        active: true,
+        mustResetPassword: false,
+        preferences: {},
+      },
+      {
+        id: 303,
+        uid: 'g-existing-hod',
+        prn: null,
+        employeeId: 'HOD-01',
+        email: 'hod.mech@vvce.ac.in',
+        fullName: 'HOD Mechanical',
+        role: 'HOD',
+        departmentId: 6,
+        academicYear: '2026-27',
+        avatarUrl: null,
+        passwordHash: null,
+        accountStatus: 'ACTIVE',
+        active: true,
+        mustResetPassword: false,
+        preferences: {},
+      },
+      {
+        id: 304,
+        uid: 'g-existing-expired-default',
+        prn: '26vvcecse0094',
+        employeeId: null,
+        email: '26vvcecse0094@vvce.ac.in',
+        fullName: 'Expired Default Student',
+        role: 'STUDENT',
+        departmentId: 1,
+        academicYear: '2026-27',
+        avatarUrl: null,
+        passwordHash: expiredDefaultHash,
+        tempPasswordExpiresAt: pastExpiry,
+        accountStatus: 'ACTIVE',
+        active: true,
+        mustResetPassword: true,
+        preferences: {},
+      },
+      {
+        id: 305,
+        uid: 'g-existing-random-otp',
+        prn: '26vvcecse0095',
+        employeeId: null,
+        email: '26vvcecse0095@vvce.ac.in',
+        fullName: 'Random OTP Student',
+        role: 'STUDENT',
+        departmentId: 1,
+        academicYear: '2026-27',
+        avatarUrl: null,
+        passwordHash: randomOtpHash,
+        tempPasswordExpiresAt: pastExpiry,
+        accountStatus: 'ACTIVE',
+        active: true,
+        mustResetPassword: true,
+        preferences: {},
+      },
+    ]);
+
+    const pwlessRes = await resolveGoogleSignInAccount(
+      {
+        uid: 'g-existing-pwless',
+        email: '26vvcecse0091@vvce.ac.in',
+        emailVerified: true,
+        envDefaultPassword: MOCK_ENV_SECRET,
+      },
+      repo
+    );
+    expect(pwlessRes.user.id).toBe(301);
+    expect(pwlessRes.user.mustResetPassword).toBe(false);
+    expect(pwlessRes.user.tempPasswordExpiresAt).toBeNull();
+    expect((pwlessRes.user.preferences as Record<string, unknown>).usingDefaultPassword).toBe(true);
+    expect(verifyPassword(MOCK_ENV_SECRET, pwlessRes.user.passwordHash)).toBe(true);
+
+    const hasPwRes = await resolveGoogleSignInAccount(
+      {
+        uid: 'g-existing-haspw',
+        email: '26vvcecse0092@vvce.ac.in',
+        emailVerified: true,
+        envDefaultPassword: MOCK_ENV_SECRET,
+      },
+      repo
+    );
+    expect(hasPwRes.user.id).toBe(302);
+    expect(hasPwRes.user.passwordHash).toBe(customHash);
+    expect(hasPwRes.user.mustResetPassword).toBe(false);
+    expect(verifyPassword('MyPersonal!Pass88', hasPwRes.user.passwordHash)).toBe(true);
+
+    const hodRes = await resolveGoogleSignInAccount(
+      {
+        uid: 'g-existing-hod',
+        email: 'hod.mech@vvce.ac.in',
+        emailVerified: true,
+        envDefaultPassword: MOCK_ENV_SECRET,
+      },
+      repo
+    );
+    expect(hodRes.user.id).toBe(303);
+    expect(hodRes.user.passwordHash).toBeNull();
+    expect(hodRes.user.mustResetPassword).toBe(false);
+
+    // Existing expired default account has expiry & forced-reset cleared while keeping passwordHash
+    const expiredDefaultRes = await resolveGoogleSignInAccount(
+      {
+        uid: 'g-existing-expired-default',
+        email: '26vvcecse0094@vvce.ac.in',
+        emailVerified: true,
+        envDefaultPassword: MOCK_ENV_SECRET,
+      },
+      repo
+    );
+    expect(expiredDefaultRes.user.id).toBe(304);
+    expect(expiredDefaultRes.user.passwordHash).toBe(expiredDefaultHash);
+    expect(expiredDefaultRes.user.mustResetPassword).toBe(false);
+    expect(expiredDefaultRes.user.tempPasswordExpiresAt).toBeNull();
+    expect((expiredDefaultRes.user.preferences as Record<string, unknown>).usingDefaultPassword).toBe(true);
+
+    // Existing random OTP account KEEPS its expiry & forced reset!
+    const randomOtpRes = await resolveGoogleSignInAccount(
+      {
+        uid: 'g-existing-random-otp',
+        email: '26vvcecse0095@vvce.ac.in',
+        emailVerified: true,
+        envDefaultPassword: MOCK_ENV_SECRET,
+      },
+      repo
+    );
+    expect(randomOtpRes.user.id).toBe(305);
+    expect(randomOtpRes.user.passwordHash).toBe(randomOtpHash);
+    expect(randomOtpRes.user.mustResetPassword).toBe(true);
+    expect(randomOtpRes.user.tempPasswordExpiresAt).toEqual(pastExpiry);
   });
 });

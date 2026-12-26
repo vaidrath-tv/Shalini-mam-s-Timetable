@@ -7,7 +7,10 @@ import { fileURLToPath } from 'node:url';
 import { ensureLocalSchemaReady } from './src/db/index.ts';
 import apiRouter from './src/server/routes.ts';
 import { ensurePermanentLeadershipAccounts } from './src/server/seed.ts';
-import { migratePendingGoogleAccounts } from './src/server/googleAccountService.ts';
+import {
+  backfillDefaultPasswordsForExistingAccounts,
+  migratePendingGoogleAccounts,
+} from './src/server/googleAccountService.ts';
 import { startEventLifecycleScheduler } from './src/server/improvementsRoutes.ts';
 import { startExamReminderScheduler } from './src/server/examService.ts';
 
@@ -21,6 +24,15 @@ async function startServer() {
   await migratePendingGoogleAccounts().catch((err) => {
     console.warn('[auth] Pending Google account migration warning:', err instanceof Error ? err.message : err);
   });
+  await backfillDefaultPasswordsForExistingAccounts()
+    .then((res) => {
+      if (res.configured && res.updated > 0) {
+        console.log(`[auth] Backfilled default initial password policy for ${res.updated} passwordless Student/CR/Faculty account(s) (72h expiry, forced change).`);
+      }
+    })
+    .catch((err) => {
+      console.warn('[auth] Default password backfill warning:', err instanceof Error ? err.message : err);
+    });
 
   const app = express();
   const httpServer = http.createServer(app);

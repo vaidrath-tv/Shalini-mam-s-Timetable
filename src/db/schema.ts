@@ -35,6 +35,7 @@ export const academicYears = pgTable('academic_years', {
   label: text('label').notNull().unique(),
   startDate: text('start_date').notNull(),
   endDate: text('end_date').notNull(),
+  currentTerm: text('current_term').notNull().default('ODD'), // 'ODD' | 'EVEN'
   isCurrent: boolean('is_current').notNull().default(false),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
@@ -75,6 +76,9 @@ export const users = pgTable('users', {
   tempPasswordExpiresAt: timestamp('temp_password_expires_at'),
   mustResetPassword: boolean('must_reset_password').notNull().default(false),
   departmentId: integer('department_id').references(() => departments.id, { onDelete: 'set null' }),
+  joiningYear: integer('joining_year'),
+  yearOfStudy: integer('year_of_study'),
+  academicReviewStatus: text('academic_review_status'), // VALID | COMPLETION_REVIEW | ADMIN_REVIEW | OVERRIDDEN | UNPARSED
   semester: integer('semester'),
   sectionId: integer('section_id').references(() => sections.id, { onDelete: 'set null' }),
   labBatch: text('lab_batch'),
@@ -115,6 +119,19 @@ export const users = pgTable('users', {
       readNotificationIds?: number[];
       capabilities?: {
         canManageEvents?: boolean;
+      };
+      academicAssignment?: {
+        manualOverride?: boolean;
+        overrideFields?: Array<'year' | 'semester' | 'branch' | 'section'>;
+        overrideReason?: string | null;
+        overriddenBy?: number | null;
+        overriddenAt?: string | null;
+        lastAssignedAcademicYear?: string | null;
+        lastAssignedTerm?: 'ODD' | 'EVEN' | null;
+        lastPromotedAcademicYear?: string | null;
+        lastPromotionRunId?: number | null;
+        reviewReason?: string | null;
+        updatedAt?: string | null;
       };
     }>()
     .notNull()

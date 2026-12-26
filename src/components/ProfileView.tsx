@@ -55,6 +55,7 @@ interface ProfileViewProps {
   user: AuthUser;
   branding: BrandingConfig;
   reference: ReferenceData;
+  initialTab?: ProfileTab;
   onUserUpdated: (next: AuthUser) => void;
   onOpenCreateAccount?: () => void;
   onOpenRequests?: () => void;
@@ -167,6 +168,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   user,
   branding,
   reference,
+  initialTab,
   onUserUpdated,
   onOpenCreateAccount,
   onOpenRequests,
@@ -184,8 +186,15 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Navigation tab (default to Security if temporary password reset is required)
-  const [activeTab, setActiveTab] = useState<ProfileTab>(user.mustResetPassword ? 'SECURITY' : 'OVERVIEW');
+  // Navigation tab (default to Security if temporary password reset is required or requested via reminder)
+  const [activeTab, setActiveTab] = useState<ProfileTab>(
+    user.mustResetPassword ? 'SECURITY' : initialTab || 'OVERVIEW'
+  );
+  useEffect(() => {
+    if (initialTab && initialTab !== 'OVERVIEW') {
+      setActiveTab(initialTab);
+    }
+  }, [initialTab]);
 
   // Owner-only private profile state (fetched via GET /api/auth/profile)
   const [profile, setProfile] = useState<UserProfileDetails | null>(null);
@@ -852,6 +861,26 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               Go to Security
             </button>
           )}
+        </div>
+      )}
+
+      {/* Optional reminder for accounts still on the default password */}
+      {!user.mustResetPassword && user.usingDefaultPassword && activeTab !== 'SECURITY' && (
+        <div className="rounded-xl border border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/30 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 text-xs text-sky-900 dark:text-sky-200 leading-relaxed">
+            <KeyRound className="w-4 h-4 text-sky-700 dark:text-sky-400 shrink-0 mt-0.5" />
+            <span>
+              You are currently using the default password. It does not expire, and you can set a personal password
+              anytime in the <strong>Security</strong> tab.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActiveTab('SECURITY')}
+            className="px-3 py-1.5 rounded-lg bg-sky-700 hover:bg-sky-800 dark:bg-sky-500 dark:hover:bg-sky-400 text-white dark:text-slate-950 text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors motion-reduce:transition-none"
+          >
+            Go to Security
+          </button>
         </div>
       )}
 
